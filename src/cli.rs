@@ -12,7 +12,29 @@ pub enum Invocation {
     List,
     Help,
     Request(Req),
+    /// `runbox --attach [ID]`: answer a waiting request from this terminal.
+    Attach(Option<String>),
+    /// The window process's side of --attach. Not in the usage text: only
+    /// `runbox --attach` sends these.
+    AttachList,
+    AttachClaim {
+        id: String,
+        pid: u32,
+    },
+    AttachDone {
+        id: String,
+        outcome: AttachOutcome,
+    },
     Bad(String),
+}
+
+/// How an attached request ended. `path` is a file holding the run's cleaned
+/// output; the window process reads it and removes it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttachOutcome {
+    Ran { code: u8, path: String },
+    Killed { code: u8, path: String },
+    Declined,
 }
 
 fn valid_id(name: &str) -> bool {
@@ -30,8 +52,13 @@ pub fn parse(args: &[String]) -> Invocation {
         match args[0].as_str() {
             "--help" | "-h" => return Invocation::Help,
             "--list" => return Invocation::List,
+            "--attach" => return Invocation::Attach(None),
+            "--attach-list" => return Invocation::AttachList,
             _ => {}
         }
+    }
+    if let Some(attach) = parse_attach(args) {
+        return attach;
     }
 
     let mut command: Option<String> = None;
@@ -90,6 +117,49 @@ pub fn parse(args: &[String]) -> Invocation {
             output_file,
         }),
         None => Invocation::Bad(args.join(" ")),
+    }
+}
+
+/// The `--attach ID` and hidden `--attach-*` forms, or None when `args` isn't one.
+fn parse_attach(args: &[String]) -> Option<Invocation> {
+    let bad = || Some(Invocation::Bad(args.join(" ")));
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        ["--attach", id] => {
+            if valid_id(id) {
+                Some(Invocation::Attach(Some(id.to_string())))
+            } else {
+                bad()
+            }
+        }
+        ["--attach-claim", id, pid] => match pid.parse::<u32>() {
+            Ok(pid) if valid_id(id) && pid > 0 => Some(Invocation::AttachClaim {
+                id: id.to_string(),
+                pid,
+            }),
+            _ => bad(),
+        },
+        ["--attach-done", id, "declined"] if valid_id(id) => Some(Invocation::AttachDone {
+            id: id.to_string(),
+            outcome: AttachOutcome::Declined,
+        }),
+        ["--attach-done", id, kind @ ("ran" | "killed"), code, path] if valid_id(id) => {
+            let Ok(code) = code.parse::<u8>() else {
+                return bad();
+            };
+            let path = path.to_string();
+            let outcome = if *kind == "ran" {
+                AttachOutcome::Ran { code, path }
+            } else {
+                AttachOutcome::Killed { code, path }
+            };
+            Some(Invocation::AttachDone {
+                id: id.to_string(),
+                outcome,
+            })
+        }
+        [first, ..] if first.starts_with("--attach") => bad(),
+        _ => None,
     }
 }
 

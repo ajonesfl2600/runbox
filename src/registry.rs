@@ -95,6 +95,14 @@ impl Registry {
         self.entries.iter().find(|e| e.id == id).map(|e| e.state)
     }
 
+    /// When the request `id` arrived (unix seconds), for `runbox --attach`'s menu.
+    pub fn opened_at(&self, id: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.opened_at)
+    }
+
     /// The id of the request window that finished longest ago (opened first), if any.
     /// Its window sits idle, so a new request can reuse it.
     pub fn oldest_done(&self) -> Option<String> {

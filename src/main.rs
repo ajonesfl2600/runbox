@@ -2,12 +2,15 @@
 //!
 //!   runbox                    open the popup (or bring the open one back)
 //!   runbox --request "CMD"    open a window with CMD for the user to review and run;
-//!                             waits, prints what the run showed, exits with its code
+//!                             waits, prints what the run showed, exits with its code.
+//!                             The window opens without taking focus and closes
+//!                             itself once the caller has the result
 //!   runbox --list             show the open requests
 //!
 //! One process (the GApplication primary) owns every window. Each `--request`
 //! gets its own window, tracked in a `registry::Registry`, and its own answer.
 
+mod attach;
 mod cli;
 mod registry;
 mod result;
@@ -44,6 +47,8 @@ const USAGE: &str = "usage:
   runbox --request \"CMD\" [--id NAME] [--json] [--output-file PATH]
                             open a window with CMD for review; Enter runs it, Esc declines.
                             Waits, prints the run's output, exits with the command's code.
+                            The window opens without taking focus, and closes itself
+                            once the command ends and its result is back here.
                             125 = declined or not finished, 75 = busy, 2 = bad arguments.
       --id NAME             label for the window and the result (1-32 of A-Z a-z 0-9 . _ -);
                             left off, runbox picks one (r1, r2, ...)
@@ -52,6 +57,9 @@ const USAGE: &str = "usage:
                             started, ended (unix seconds), output
       --output-file PATH    also write the full output to PATH (created mode 0600)
   runbox --list             show the open requests: id, state, seconds open, command
+  runbox --attach [ID]      answer a waiting request from this terminal (e.g. over ssh):
+                            pick one, Enter runs it here, n declines. Its caller gets the
+                            result exactly as if it ran in the window.
 ";
 
 /// Every window the primary process owns.
@@ -116,6 +124,21 @@ fn main() -> glib::ExitCode {
                 }
             }
             Invocation::Open => {}
+            // Runs here, in this terminal: it talks to the window process through
+            // the hidden --attach-* calls below.
+            Invocation::Attach(id) => return attach_here(id),
+            // Nothing is open when there's no window process: say so, don't start one.
+            Invocation::AttachList => {
+                if !window_process_running().unwrap_or(false) {
+                    return glib::ExitCode::SUCCESS;
+                }
+            }
+            Invocation::AttachClaim { .. } | Invocation::AttachDone { .. } => {
+                if !window_process_running().unwrap_or(false) {
+                    eprintln!("runbox: no requests are open");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
         }
     }
 
@@ -153,6 +176,16 @@ fn main() -> glib::ExitCode {
                 glib::ExitCode::SUCCESS
             }
             Invocation::Request(req) => open_request(app, &hub, req, caller),
+            Invocation::AttachList => {
+                caller.print_literal(&attach_list_text(&hub.borrow()));
+                glib::ExitCode::SUCCESS
+            }
+            Invocation::AttachClaim { id, pid } => attach_claim(&hub, &id, pid, caller),
+            Invocation::AttachDone { id, outcome } => attach_done(&hub, &id, outcome, caller),
+            Invocation::Attach(_) => {
+                caller.printerr_literal("runbox: --attach runs in your own terminal, not here\n");
+                glib::ExitCode::from(request_exit::USAGE)
+            }
             Invocation::Help => {
                 caller.print_literal(USAGE);
                 glib::ExitCode::SUCCESS
@@ -237,14 +270,20 @@ fn open_request(
         output_file,
         now,
     );
-    runbox.present();
     match runbox.request(&req.command, request) {
-        // Placeholder until the run finishes; anything abnormal reads as not run.
-        Ok(()) => glib::ExitCode::from(request_exit::NOT_RUN),
+        Ok(()) => {
+            // Not present(): that takes keyboard focus, and the person may be
+            // typing somewhere else when the request pops up.
+            runbox.show_without_focus();
+            // Placeholder until the run finishes; anything abnormal reads as not run.
+            glib::ExitCode::from(request_exit::NOT_RUN)
+        }
         Err(why) => {
             // Shouldn't happen: the window is new or finished. Undo the booking so
-            // the id and the slot don't stay taken by a request that isn't there.
+            // the id and the slot don't stay taken by a request that isn't there,
+            // and drop the window, which was never shown.
             hub.borrow_mut().forget(&request_id);
+            runbox.close();
             busy(caller, why)
         }
     }
@@ -352,6 +391,316 @@ fn ensure_window_process() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Err("the window didn't start within 5 s".to_string())
+}
+
+// ---- runbox --attach ----
+//
+// `runbox --attach` runs in the terminal it was typed in (an ssh session from a
+// phone, say). It never opens a window: it asks the window process for the
+// waiting requests, claims one, runs it right there through util-linux `script`
+// (so a sudo or ssh password prompt works in that terminal, and the run is
+// recorded), and hands the result back. The window process then answers the
+// original `--request` caller exactly as a run in its window would.
+
+/// How often the window process checks that a claiming `--attach` is still alive.
+const ATTACH_WATCH: Duration = Duration::from_secs(2);
+
+/// The window process's answer to `--attach-list`: one line per waiting request,
+/// `id TAB opened_at TAB command`, the command escaped onto one line.
+fn attach_list_text(hub: &Hub) -> String {
+    let mut out = String::new();
+    for (id, window) in &hub.windows {
+        let Some(command) = window.waiting_command() else {
+            continue;
+        };
+        let opened = hub.registry.opened_at(id).unwrap_or(0);
+        out += &format!("{id}\t{opened}\t{}\n", escape_line(&command));
+    }
+    out
+}
+
+fn escape_line(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+fn unescape_line(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Where `--attach` records a run of request `id`: the raw `script` log, and the
+/// cleaned output it hands back. Both in XDG_RUNTIME_DIR (a per-user tmpfs, 0700).
+fn attach_paths(id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    (
+        dir.join(format!("runbox-attach-{id}.log")),
+        dir.join(format!("runbox-attach-{id}.out")),
+    )
+}
+
+fn attach_claim(
+    hub: &Rc<RefCell<Hub>>,
+    id: &str,
+    pid: u32,
+    caller: &gio::ApplicationCommandLine,
+) -> glib::ExitCode {
+    let Some(window) = hub.borrow().window(id) else {
+        caller.printerr_literal(&format!("runbox: no request named {id} is open\n"));
+        return glib::ExitCode::FAILURE;
+    };
+    let Some(command) = window.claim_remote(pid) else {
+        caller.printerr_literal(&format!(
+            "runbox: request {id} isn't waiting (it's running, done, or already taken)\n"
+        ));
+        return glib::ExitCode::FAILURE;
+    };
+    hub.borrow_mut().registry.set_state(id, State::Running);
+    // If the attach process dies without reporting (the ssh session dropped), end
+    // the request as killed with whatever the run recorded, so its caller never hangs.
+    let id_owned = id.to_string();
+    let weak = window.clone();
+    glib::timeout_add_local(ATTACH_WATCH, move || {
+        if weak.remote_pid() != Some(pid) {
+            return glib::ControlFlow::Break;
+        }
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return glib::ControlFlow::Continue;
+        }
+        let (log, out) = attach_paths(&id_owned);
+        let output = std::fs::read(&log)
+            .map(|raw| attach::clean_log(&raw))
+            .unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&out);
+        weak.finish_remote(&output, 129, result::Status::Killed);
+        glib::ControlFlow::Break
+    });
+    caller.print_literal(&command);
+    glib::ExitCode::SUCCESS
+}
+
+fn attach_done(
+    hub: &Rc<RefCell<Hub>>,
+    id: &str,
+    outcome: cli::AttachOutcome,
+    caller: &gio::ApplicationCommandLine,
+) -> glib::ExitCode {
+    let Some(window) = hub.borrow().window(id) else {
+        caller.printerr_literal(&format!("runbox: no request named {id} is open\n"));
+        return glib::ExitCode::FAILURE;
+    };
+    if window.remote_pid().is_none() {
+        caller.printerr_literal(&format!(
+            "runbox: request {id} isn't being answered with --attach\n"
+        ));
+        return glib::ExitCode::FAILURE;
+    }
+    let (log, _) = attach_paths(id);
+    let _ = std::fs::remove_file(&log);
+    let (output, code, status) = match outcome {
+        cli::AttachOutcome::Declined => (
+            String::new(),
+            request_exit::NOT_RUN,
+            result::Status::Declined,
+        ),
+        cli::AttachOutcome::Ran { code, path } => {
+            (read_and_remove(&path), code, result::Status::Ran)
+        }
+        cli::AttachOutcome::Killed { code, path } => {
+            (read_and_remove(&path), code, result::Status::Killed)
+        }
+    };
+    window.finish_remote(&output, code, status);
+    glib::ExitCode::SUCCESS
+}
+
+fn read_and_remove(path: &str) -> String {
+    let text = std::fs::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    text
+}
+
+/// One `runbox --attach-*` call to the window process, from this terminal. An ssh
+/// session may not have the session bus address set; it's the same user, so the
+/// user bus under XDG_RUNTIME_DIR is the one.
+fn attach_call(args: &[&str]) -> Result<std::process::Output, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("can't find runbox itself: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null());
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+        && let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+    {
+        cmd.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/bus", Path::new(&dir).display()),
+        );
+    }
+    cmd.output()
+        .map_err(|e| format!("couldn't run runbox: {e}"))
+}
+
+fn read_answer() -> Option<String> {
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line),
+    }
+}
+
+fn attach_here(want: Option<String>) -> glib::ExitCode {
+    use std::io::Write;
+    let listed = match attach_call(&["--attach-list"]) {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            return glib::ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("runbox: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let entries: Vec<registry::Entry> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let id = parts.next()?.to_string();
+            let opened_at = parts.next()?.parse().ok()?;
+            let command = unescape_line(parts.next()?);
+            Some(registry::Entry {
+                id,
+                command,
+                state: State::Waiting,
+                opened_at,
+            })
+        })
+        .collect();
+
+    let id = match want {
+        Some(id) => id,
+        None => {
+            if attach::waiting(&entries).is_empty() {
+                print!("{}", attach::menu_text(&entries, unix_now()));
+                return glib::ExitCode::SUCCESS;
+            }
+            loop {
+                print!("{}", attach::menu_text(&entries, unix_now()));
+                let _ = std::io::stdout().flush();
+                let Some(line) = read_answer() else {
+                    return glib::ExitCode::SUCCESS;
+                };
+                match attach::parse_pick(&line, &entries) {
+                    attach::Pick::Id(id) => break id,
+                    attach::Pick::Quit => return glib::ExitCode::SUCCESS,
+                    attach::Pick::Bad(why) => println!("{why}"),
+                }
+            }
+        }
+    };
+
+    let pid = std::process::id().to_string();
+    let command = match attach_call(&["--attach-claim", &id, &pid]) {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            return glib::ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("runbox: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+
+    let run = loop {
+        print!("{}", attach::confirm_text(&command));
+        let _ = std::io::stdout().flush();
+        // No answer at all (end of input) is a no.
+        let Some(line) = read_answer() else {
+            break false;
+        };
+        match attach::parse_answer(&line) {
+            attach::Answer::Run => break true,
+            attach::Answer::Decline => break false,
+            attach::Answer::Unknown => println!("Enter runs it, n declines."),
+        }
+    };
+    if !run {
+        let done = attach_call(&["--attach-done", &id, "declined"]);
+        println!("Declined. The caller gets 125.");
+        return match done {
+            Ok(out) if out.status.success() => glib::ExitCode::SUCCESS,
+            _ => glib::ExitCode::FAILURE,
+        };
+    }
+
+    let (log, out_path) = attach_paths(&id);
+    // Exactly what a window runs: the same shell, as a login shell (runner::shell_argv).
+    let shell = runner::shell_argv("").remove(0);
+    let argv = attach::script_argv(&shell, &log);
+    let status = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env(attach::COMMAND_VAR, &command)
+        .status();
+    let raw = std::fs::read(&log).unwrap_or_default();
+    let (kind, code) = match status {
+        Ok(st) => match st.code() {
+            Some(c) => ("ran", u8::try_from(c).unwrap_or(1)),
+            // script itself was killed; the command may still have finished.
+            None => match attach::logged_exit_code(&raw) {
+                Some(c) => ("ran", u8::try_from(c).unwrap_or(1)),
+                None => ("killed", 129),
+            },
+        },
+        Err(e) => {
+            eprintln!("runbox: couldn't run script: {e}");
+            ("killed", request_exit::NOT_RUN)
+        }
+    };
+    let output = attach::clean_log(&raw);
+    if let Err(e) = write_private(&out_path, &output) {
+        eprintln!("runbox: couldn't save the output for the caller: {e}");
+    }
+    let code_text = code.to_string();
+    let out_text = out_path.display().to_string();
+    match attach_call(&["--attach-done", &id, kind, &code_text, &out_text]) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprint!("{}", String::from_utf8_lossy(&out.stderr)),
+        Err(e) => eprintln!("runbox: {e}"),
+    }
+    let _ = std::fs::remove_file(&log);
+    glib::ExitCode::from(code)
+}
+
+/// Write `text` to `path`, readable by this user only.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(text.as_bytes())
 }
 
 #[cfg(test)]

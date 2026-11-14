@@ -293,6 +293,8 @@ check "WM_CLASS matches the .desktop StartupWMClass" \
 # Output shows in the window
 type_cmd "echo hello-runbox"; xdotool key Return
 check "Enter runs the command and output shows" 'wait_for "hello-runbox" && grep -qF "[exit 0]" "$DUMP"'
+sleep 0.5
+check "plain window stays open after a command finishes" 'app_alive && [[ "$(window_count)" == 1 && "$(xdotool getactivewindow 2>/dev/null)" == "$WID" ]]'
 
 # apt-style [Y/n] prompt answered in the popup
 type_cmd "printf 'Continue? [Y/n] '; read a; echo got:\$a"; xdotool key Return
@@ -490,15 +492,21 @@ check "the moved window closes on Esc" '! app_alive'
 # runbox --request: a caller puts a command in the box; it runs only on Enter.
 REQ_OUT="$WORK/req.out"; REQ_ERR="$WORK/req.err"
 
+# A request window opens without focus, so request_bg clicks into it the way a
+# person would (windowactivate), and keys typed after it land there.
 request_bg() {
     rm -f "$REQ_OUT" "$REQ_ERR"
     RUNBOX_DUMP="$DUMP" SHELL=/bin/bash "$BIN" --request "$1" >"$REQ_OUT" 2>"$REQ_ERR" &
     RPID=$!
+    WID=""
     for _ in $(seq 300); do
-        [[ -n "$(xdotool search --onlyvisible --name '^Runbox \[' 2>/dev/null)" ]] && break
+        WID=$(xdotool search --onlyvisible --name '^Runbox \[' 2>/dev/null | head -1)
+        [[ -n "$WID" ]] && break
         sleep 0.01
     done
     sleep 0.4
+    [[ -n "$WID" ]] && xdotool windowactivate --sync "$WID" 2>/dev/null
+    sleep 0.2
 }
 
 # Wait for the requesting process to exit; sets RC (999 = still waiting).
@@ -511,11 +519,32 @@ wait_rc() {
     done
 }
 
-window_pid() { pgrep -nx runbox; }
+# Live runbox processes, oldest first. A zombie doesn't count: it has exited.
+# The window process is started detached, so once the request that started it
+# exits it belongs to PID 1. In a CI job container PID 1 is `tail -f /dev/null`,
+# which never reaps, so an exited window process lingers there as a zombie that
+# `pgrep -x runbox` still matches. A desktop session's init reaps it at once.
+live_runbox() { ps -C runbox -o pid=,stat= --sort=start_time | awk '$2 !~ /^Z/ { print $1 }'; }
+window_pid() { live_runbox | tail -n 1; }
+
+# live_runbox itself: it must still see a live runbox and must drop one that has
+# exited, whether or not anything reaped it. A copy of sleep named runbox stands in.
+mkdir -p "$WORK/fake-bin"; cp "$(command -v sleep)" "$WORK/fake-bin/runbox"
+"$WORK/fake-bin/runbox" 30 & FAKE_LIVE=$!
+( "$WORK/fake-bin/runbox" 0 & echo $! >"$WORK/fake-orphan.pid" )
+sleep 0.5
+FAKE_ORPHAN=$(cat "$WORK/fake-orphan.pid")
+echo "      exited orphan runbox $FAKE_ORPHAN: state $(ps -o stat= -p "$FAKE_ORPHAN" || echo gone)"
+check "live_runbox lists a live runbox process" 'grep -qx "$FAKE_LIVE" <<<"$(live_runbox)"'
+check "live_runbox drops an orphan that exited (zombie or reaped)" '! grep -qx "$FAKE_ORPHAN" <<<"$(live_runbox)"'
+kill "$FAKE_LIVE"; wait "$FAKE_LIVE" 2>/dev/null
+check "live_runbox drops a runbox that was killed" '! grep -qx "$FAKE_LIVE" <<<"$(live_runbox)"'
 
 # Cold start: no window open, the request opens one and gets the answer back.
 check "no window before the first request" '[[ "$(window_count)" == 0 ]]'
 request_bg "echo req-out; printf 'Name? '; read n; echo hi:\$n"
+check "request: a request with no --id gets a generated one in the title" \
+    '[[ -n "$(xdotool search --onlyvisible --name "^Runbox \[r[0-9]+\]\$" 2>/dev/null)" ]]'
 xdotool key Return
 sleep 0.8
 xdotool type --delay 8 "bob"; xdotool key Return
@@ -523,13 +552,14 @@ wait_rc
 check "request: exit code comes back (0)" '[[ "$RC" == 0 ]]'
 check "request: output comes back" 'grep -qx "req-out" "$REQ_OUT" && grep -qx "hi:bob" "$REQ_OUT"'
 check "request: output starts with the command line" 'head -1 "$REQ_OUT" | grep -qF "$ echo req-out"'
-check "request: window stays open afterwards" '[[ "$(window_count)" == 1 ]]'
-check "request: a request with no --id gets a generated one in the title" \
-    '[[ -n "$(xdotool search --onlyvisible --name "^Runbox \[r[0-9]+\]\$" 2>/dev/null)" ]]'
+sleep 0.5
+check "request: the window closes by itself once the caller has the result (exit 0)" '[[ "$(window_count)" == 0 ]]'
 
-request_bg "exit 4"; xdotool key Return; wait_rc
+request_bg "echo four-out; exit 4"; xdotool key Return; wait_rc
+sleep 0.5
 check "request: command's own exit code (4)" '[[ "$RC" == 4 ]]'
-check "request: the next request takes over the finished window (still 1)" '[[ "$(window_count)" == 1 ]]'
+check "request: a non-zero exit sends the output too" 'grep -qx "four-out" "$REQ_OUT" && head -1 "$REQ_OUT" | grep -qF "$ echo four-out; exit 4"'
+check "request: a non-zero exit closes the window by itself too" '[[ "$(window_count)" == 0 ]]'
 
 request_bg "read -s -p 'Password: ' p; echo; echo len:\${#p}"
 xdotool key Return; sleep 0.8
@@ -542,7 +572,9 @@ check "request: long output includes scrollback (3000 lines)" \
     '[[ "$RC" == 0 ]] && grep -qx 1 "$REQ_OUT" && grep -qx 3000 "$REQ_OUT" && [[ "$(grep -cxE "[0-9]+" "$REQ_OUT")" == 3000 ]]'
 
 request_bg "sleep 30"; xdotool key Return; sleep 0.8; xdotool key ctrl+c; wait_rc
+sleep 0.5
 check "request: Ctrl+C gives 130" '[[ "$RC" == 130 ]]'
+check "request: a killed command's window closes by itself" '[[ "$(window_count)" == 0 ]]'
 
 # Nothing runs without Enter: decline with Esc.
 request_bg "touch $WORK/must-not-exist"
@@ -609,6 +641,97 @@ win_pos() { eval "$(xdotool getwindowgeometry --shell "$1")"; echo "$X $Y"; }
 # One field of the one-line JSON a --json caller printed.
 json_has() { grep -qF -- "$2" "$WORK/$1.out"; }
 
+# ---------------------------------------------------------------------------
+# Focus. A request window must not take focus from what the person is typing
+# in. xev stands in for that other app: a big window under where requests open,
+# logging every key it gets. A key that went to runbox instead would be missing
+# from xev's log and would show up in the request's command.
+xdotool mousemove 0 0
+xev -geometry 1500x900+20+20 >"$WORK/xev.log" 2>&1 &
+XEV_PID=$!
+XEV_WID=""
+for _ in $(seq 300); do
+    XEV_WID=$(xdotool search --onlyvisible --name '^Event Tester$' 2>/dev/null | head -1)
+    [[ -n "$XEV_WID" ]] && break
+    sleep 0.02
+done
+xev_keys() { grep -c '^KeyPress event' "$WORK/xev.log"; }
+focus_xev() { xdotool windowactivate --sync "$XEV_WID" 2>/dev/null; sleep 0.4; }
+active_is() { [[ "$(xdotool getactivewindow 2>/dev/null)" == "$1" ]]; }
+# True when window $1 is stacked above window $2 (_NET_CLIENT_LIST_STACKING is bottom to top).
+stacked_above() {
+    local list hi lo i=0 pos_hi=-1 pos_lo=-1
+    hi=$(printf '0x%x' "$1"); lo=$(printf '0x%x' "$2")
+    list=$(xprop -root _NET_CLIENT_LIST_STACKING | sed 's/.*# //; s/,//g')
+    for w in $list; do
+        [[ $((w)) == $((hi)) ]] && pos_hi=$i
+        [[ $((w)) == $((lo)) ]] && pos_lo=$i
+        i=$((i + 1))
+    done
+    (( pos_hi > pos_lo && pos_lo >= 0 ))
+}
+wm_state() { xprop -id "$1" _NET_WM_STATE 2>/dev/null; }
+# 40 keys at 50 ms apart: two seconds of steady typing.
+TYPED=$(printf 'qwertyuiop%.0s' 1 2 3 4)
+
+check "focus: the other app (xev) is up and has focus" '[[ -n "$XEV_WID" ]] && focus_xev && active_is "$XEV_WID"'
+K0=$(xev_keys)
+xdotool type --delay 50 "$TYPED" &
+TYPER=$!
+sleep 0.4
+req_start f1 --id f1 --request "echo focus-one"
+wait_win f1
+wait "$TYPER"
+sleep 0.5
+F1=$(win_of f1)
+echo "      xev got $(( $(xev_keys) - K0 )) of ${#TYPED} keys; active=$(xdotool getactivewindow 2>/dev/null) xev=$XEV_WID f1=$F1"
+echo "      f1 _NET_WM_STATE: $(wm_state "$F1" | sed 's/.*= //')"
+check "focus: a request window opened while typing" '[[ -n "$F1" ]]'
+check "focus: the app being typed in kept focus" 'active_is "$XEV_WID"'
+check "focus: every typed key reached that app, none went to runbox" '(( $(xev_keys) - K0 == ${#TYPED} ))'
+check "focus: the request window opened on top of it" 'stacked_above "$F1" "$XEV_WID"'
+check "focus: the request window asks for attention" 'wm_state "$F1" | grep -q _NET_WM_STATE_DEMANDS_ATTENTION'
+check "focus: the request is still waiting, untouched" 'req_alive f1 && "$BIN" --list | grep -qP "^f1\twaiting\t\d+s\techo focus-one$"'
+# The person clicks the command box, then Enter runs the command as handed over.
+WID=$F1
+click_at 200 22
+sleep 0.4
+check "focus: a click gives the request window focus" 'active_is "$F1"'
+check "focus: once clicked, it's an ordinary window (no longer kept above)" '! wm_state "$F1" | grep -q _NET_WM_STATE_ABOVE'
+xdotool key Return
+req_wait f1
+sleep 0.5
+check "focus: after the click, Enter runs it and the caller gets 0" '[[ "${R_RC[f1]}" == 0 ]]'
+check "focus: the command ran exactly as handed over (no stray keys)" \
+    '[[ "$(head -1 "$WORK/f1.out")" == "\$ echo focus-one" ]] && grep -qx "focus-one" "$WORK/f1.out"'
+check "focus: the window closed by itself" '[[ "$(window_count)" == 0 ]]'
+
+# Edge: two requests pop up, one after the other, while typing goes on.
+focus_xev
+K0=$(xev_keys)
+xdotool type --delay 50 "$TYPED" &
+TYPER=$!
+sleep 0.3
+req_start f2 --id f2 --request "echo focus-two"
+sleep 0.5
+req_start f3 --id f3 --request "echo focus-three; exit 3"
+wait_win f2; wait_win f3
+wait "$TYPER"
+sleep 0.5
+echo "      xev got $(( $(xev_keys) - K0 )) of ${#TYPED} keys with two requests popping up"
+check "focus x2: both request windows opened" '[[ -n "$(win_of f2)" && -n "$(win_of f3)" ]]'
+check "focus x2: the app being typed in kept focus" 'active_is "$XEV_WID"'
+check "focus x2: every typed key reached that app" '(( $(xev_keys) - K0 == ${#TYPED} ))'
+check "focus x2: both opened on top of it" 'stacked_above "$(win_of f2)" "$XEV_WID" && stacked_above "$(win_of f3)" "$XEV_WID"'
+key_in f2 Return; key_in f3 Return
+req_wait f2; req_wait f3
+sleep 0.5
+check "focus x2: each runs as handed over (0 and 3)" \
+    '[[ "${R_RC[f2]}" == 0 && "${R_RC[f3]}" == 3 ]] && [[ "$(head -1 "$WORK/f2.out")" == "\$ echo focus-two" && "$(head -1 "$WORK/f3.out")" == "\$ echo focus-three; exit 3" ]]'
+check "focus x2: exit 3 still sends its output" 'grep -qx "focus-three" "$WORK/f3.out" && grep -q "exit 3" "$WORK/f3.err"'
+check "focus x2: both windows closed by themselves" '[[ "$(window_count)" == 0 ]]'
+kill "$XEV_PID" 2>/dev/null; wait "$XEV_PID" 2>/dev/null
+
 # Park the pointer in a corner so no tooltip pops up over a window.
 xdotool mousemove 0 0
 check "multi: nothing open before the multi-request tests" '[[ "$(window_count)" == 0 ]]'
@@ -642,10 +765,10 @@ check "multi: --json has started, ended and output" \
 check "multi: --output-file holds the output" 'grep -qx "out-b" "$WORK/b-full.txt" && head -1 "$WORK/b-full.txt" | grep -qF "$ sleep 2.5"'
 check "multi: --output-file is mode 600" '[[ "$(stat -c %a "$WORK/b-full.txt")" == 600 ]]'
 "$BIN" --list >"$WORK/list-done.out" 2>&1
-check "multi: finished windows stay open and list as done" \
-    '[[ "$(window_count)" == 2 ]] && grep -qP "^job-a\tdone\t" "$WORK/list-done.out" && grep -qP "^job-b\tdone\t" "$WORK/list-done.out"'
+check "multi: both windows closed themselves once answered (nothing listed)" \
+    '[[ "$(window_count)" == 0 ]] && ! grep -qP "^job-[ab]\t" "$WORK/list-done.out"'
 
-# The cap. Two finished windows get taken over, two more open, then a fifth is refused.
+# The cap. Four open, then a fifth is refused.
 req_start w1 --id w1 --json --request "sleep 30.7"
 wait_win w1
 req_start w2 --id w2 --json --request "touch $WORK/w2-must-not-exist"
@@ -655,7 +778,7 @@ wait_win w3
 req_start w4 --id w4 --request "touch $WORK/w4-must-not-exist"
 wait_win w4; sleep 0.4
 echo "      open windows: $(xdotool search --onlyvisible --name '^Runbox' getwindowname %@ 2>/dev/null | tr '\n' ' ')"
-check "cap: four open requests, four windows (finished ones were reused)" \
+check "cap: four open requests, four windows" \
     '[[ "$(window_count)" == 4 && -z "$(win_of job-a)" && -z "$(win_of job-b)" ]]'
 timeout 10 "$BIN" --request "touch $WORK/over-must-not-exist" --id over >"$WORK/over.out" 2>"$WORK/over.err"
 OVER_RC=$?
@@ -717,6 +840,11 @@ check "multi: every request window closed" '[[ "$(window_count)" == 0 ]]'
 # ---------------------------------------------------------------------------
 # Launch the way the menu does: through the INSTALLED .desktop file, with a PATH
 # that doesn't include ~/.local/bin.
+# Request windows now close themselves, so the window process the requests
+# started can still be inside its 10 s startup grace here. Let it exit, or the
+# launch below would open its window in that process, not the installed one.
+for _ in $(seq 150); do [[ -z "$(live_runbox)" ]] && break; sleep 0.1; done
+check "no runbox process left once every request window is gone" '[[ -z "$(live_runbox)" ]]'
 check "no window before the .desktop launch" '[[ "$(window_count)" == 0 ]]'
 env PATH=/usr/bin:/bin gio launch "$INSTALLED_DESKTOP" >"$WORK/gio.log" 2>&1
 GIO_RC=$?
@@ -727,7 +855,7 @@ for _ in $(seq 500); do
     sleep 0.01
 done
 sleep 0.3
-DESKTOP_PID=$(pgrep -nx runbox)
+DESKTOP_PID=$(window_pid)
 check "gio launch of the installed .desktop opens a runbox window" '[[ "$GIO_RC" == 0 && -n "$WID" ]]'
 check ".desktop launch runs the installed binary" \
     '[[ -n "$DESKTOP_PID" && "$(readlink "/proc/$DESKTOP_PID/exe")" == "$TEST_HOME/.local/bin/runbox" ]]'

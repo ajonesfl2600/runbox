@@ -49,19 +49,20 @@ There's one Super+R popup. Pressing Super+R again brings back the open one. Each
 runbox --request "sudo apt update"
 ```
 
-1. The command opens in its own window, with a yellow note asking you to check it.
-2. It runs only when you press Enter (or Ctrl+Enter, Alt+R, or click Run) in that window. You can edit it first.
+1. The command opens in its own window, with a note in bold red asking you to check it. The window opens on top but doesn't take keyboard focus, so if you're typing somewhere else, your keys stay there and can't change the command. Its taskbar entry flashes. (X11. On Wayland the compositor decides.)
+2. Click the window when you're ready. It runs only when you press Enter (or Ctrl+Enter, Alt+R, or click Run) in that window. You can edit it first.
 3. The caller blocks until the run ends or you close the window.
-4. On stdout the caller gets the run's text, starting with the `$ command` line. Scrollback is included, up to 10,000 lines. Anything typed at a hidden prompt, like a `sudo` password, never shows up. A short status line (`runbox: exit 0`, `runbox: declined`) goes to stderr.
+4. Once the command ends, with any exit code, and the caller has its result, the window closes by itself. The caller already has the full output, so there's nothing left to read there. The plain Super+R popup doesn't do this: it stays open until you close it.
+5. On stdout the caller gets the run's text, starting with the `$ command` line. Scrollback is included, up to 10,000 lines. Anything typed at a hidden prompt, like a `sudo` password, never shows up. A short status line (`runbox: exit 0`, `runbox: declined`) goes to stderr.
 
 ### Several requests at once
 
 Each request gets its own window and its own terminal, so a second command can wait for you, or run, while a long one is still going. Every caller gets back only its own command's output and exit code. Declining or closing one window doesn't touch the others.
 
-- Each window has an ID. It shows in the title (`Runbox [upgrade]`) and in yellow at the left of the bar, so you can tell which command is which. Pick one with `--id`, or runbox picks `r1`, `r2` and so on.
+- Each window has an ID. It shows in the title (`Runbox [upgrade]`), and in bold red at the left of the bar and in the status line, so you can tell which command is which. Pick one with `--id`, or runbox picks `r1`, `r2` and so on.
 - New windows open a little down and to the right of the last one, so they don't stack. (X11 only. On Wayland the compositor places them.)
-- At most 4 requests can be open at once. Past that, `--request` exits `75` with `runbox: busy: 4 requests already open ...` on stderr. An ID that's still open is refused with `75` too.
-- A finished window stays open so you can read it. The next request takes over the oldest finished window instead of opening a new one, so finished windows never use up the 4. Close a window with Esc when you're done with it.
+- At most 4 requests can be open at once. Past that, `--request` exits `75` with `runbox: busy: 4 requests already open ...` on stderr. An ID that's still open is refused with `75` too. A finished request's window closes by itself, so it never uses up the 4.
+- Two requests that pop up while you type don't take focus either. Each waits on top for its click.
 
 ### Flags
 
@@ -72,6 +73,7 @@ Each request gets its own window and its own terminal, so a second command can w
 | `--json` | Print one JSON object instead of the raw output (see below) |
 | `--output-file PATH` | Also write the full output to PATH. The file is created mode `0600`, because output can hold secrets. A relative path starts in the caller's folder |
 | `--list` | Print the open requests, one per line: ID, state (`waiting`, `running`, `done`), seconds open and the command's first line, tab-separated. Prints `no open requests` when there are none |
+| `--attach [ID]` | Answer a waiting request from this terminal instead of its window, for example over ssh. See [Answer from your phone](#answer-from-your-phone) |
 
 `--json` prints one line when the run ends:
 
@@ -116,6 +118,38 @@ esac
 An agent works the same way. Have it run `runbox --request "<cmd>"` through its normal shell tool and read the output and exit code. The call blocks until you act, so give that tool a long enough timeout.
 
 A few things to know. The command runs in your login shell (`$SHELL -lc`), starting in your home folder, not in the caller's folder. If you edit the command, the edited one is what runs, and the first line of the output shows it. The output is plain text with no color codes.
+
+## Answer from your phone
+
+A request waits in a window on your desktop. If you're away from the desk, you can answer it from your phone over ssh.
+
+Setup, once:
+
+1. Install [Tailscale](https://tailscale.com) on the workstation and on the iPhone, and sign both in to the same tailnet.
+2. Make sure sshd runs on the workstation.
+3. Install an ssh app on the iPhone, like Termius or Blink Shell.
+
+Then, when a request is waiting:
+
+```
+ssh ajones@<workstation's tailnet name>
+runbox --attach
+```
+
+`--attach` lists the waiting requests with their ID, how long they've waited and the command's first line. Pick one by number or ID, or type `q` to quit. `runbox --attach ID` skips the list. If nothing is waiting, it says `No requests are waiting.` and exits 0.
+
+It then shows the full command:
+
+- Enter runs it, right there in your ssh terminal. Prompts work, so you can answer a `sudo` password prompt from the phone.
+- `n` (or Esc, then Enter) declines it. The caller gets `125`, same as Esc in the window.
+
+Either way the caller gets the same output, exit code, `--json` fields and `--output-file` it would get from the window, and the window closes. While you're answering, the desktop window says "Answering this on another device" and ignores Enter. A request can only be taken once.
+
+A password you type goes into the command's terminal in your ssh session. It never leaves that session: it isn't shown and isn't in the output the caller gets back.
+
+If the ssh session drops mid-run, the request ends as `killed`, same as closing a running window.
+
+There's no network listener and no new login. You get in through the workstation's own sshd, over Tailscale.
 
 ## Install
 
@@ -170,9 +204,10 @@ runbox is an approval step. It is not a sandbox.
 ## How it's tested
 
 - `cargo test` runs the unit tests.
-- `tests/gui_xvfb.sh` is an end-to-end test on a real X11 display. It starts a private Xvfb server, runs muffin (Cinnamon's window manager) and drives runbox with xdotool: real key presses and real clicks. It answers a `[Y/n]` prompt, types a hidden password and checks it's never shown or sent back, presses Ctrl+C, checks every way to run and close, and runs the whole `--request` flow, including decline and a 3,000-line output. It opens several requests at once and checks each caller gets its own output and exit code (0 and 3), that both run at the same time, that a fifth request past the cap gets 75, that declining one window leaves the others alone, and that `--list`, `--json` (ran, declined, killed) and `--output-file` give the right fields. It clicks Exit idle and mid-run, wraps a 300-character command and checks it runs byte for byte, and drags the window by its bar and its status line, comparing the window's position before and after. It also checks that a drag in the command box or the terminal selects text and leaves the window where it was. It also installs into a throwaway home, launches through the installed `.desktop` file, and checks the window's icon, its 1px border and its background from a screenshot.
+- `tests/gui_xvfb.sh` is an end-to-end test on a real X11 display. It starts a private Xvfb server, runs muffin (Cinnamon's window manager) and drives runbox with xdotool: real key presses and real clicks. It answers a `[Y/n]` prompt, types a hidden password and checks it's never shown or sent back, presses Ctrl+C, checks every way to run and close, and runs the whole `--request` flow, including decline and a 3,000-line output. It checks that request windows close by themselves after exit 0, exit 3 and Ctrl+C, with the right output and code, and that the plain popup stays open. With xev focused and keys being typed into it, it pops up one request and then two, and checks focus stays put, every key reaches xev, the requests open on top and ask for attention, and each command runs exactly as handed over once clicked. It opens several requests at once and checks each caller gets its own output and exit code (0 and 3), that both run at the same time, that a fifth request past the cap gets 75, that declining one window leaves the others alone, and that `--list`, `--json` (ran, declined, killed) and `--output-file` give the right fields. It clicks Exit idle and mid-run, wraps a 300-character command and checks it runs byte for byte, and drags the window by its bar and its status line, comparing the window's position before and after. It also checks that a drag in the command box or the terminal selects text and leaves the window where it was. It also installs into a throwaway home, launches through the installed `.desktop` file, and checks the window's icon, its 1px border and its background from a screenshot.
+- `tests/attach_e2e.py` tests `--attach` end to end. It runs a private Xvfb display and a private session bus, and runs `--attach` in a pty with no session bus address, like an ssh login. It answers a hidden password prompt from the attach terminal and checks the secret never shows and the caller gets the right exit code and JSON. It also checks decline (`125`), nothing waiting, no window process at all, `--attach ID`, that a taken request can't be taken twice, and that a dropped session ends the request as `killed`. It needs `xvfb`, `dbus` and `script` (util-linux). If one is missing it exits 77, which means skipped.
 - The GUI test needs `xvfb`, `xdotool`, `x11-utils`, `x11-apps`, `wmctrl`, `muffin`, `dbus`, `desktop-file-utils` and `libglib2.0-bin`. If one is missing it exits 77, which means skipped. A skip is not a pass.
-- CI runs formatting, clippy, the unit tests, a release build and the GUI test on every pull request, inside a Debian 13 container.
+- CI runs formatting, clippy, the unit tests, a release build, the GUI test and the attach test on every pull request, inside a Debian 13 container.
 
 ## License
 

@@ -34,9 +34,19 @@ const INPUT_MARGIN: i32 = 6;
 const FALLBACK_LINE_PX: i32 = 18;
 /// Run and Exit are the same width, so the pair lines up and stays put.
 const BUTTON_WIDTH: i32 = 72;
-const REQUEST_HINT: &str =
-    "Requested command: check it (edit if needed), Enter to run  ·  Esc to decline";
+const REQUEST_HINT: &str = "check it (edit if needed), Enter to run  ·  Esc to decline";
 
+const REMOTE_HINT: &str =
+    "Answering this on another device (runbox --attach)  ·  Esc here declines it";
+
+/// The request name's colour, in the bar and the status line. A clear red that
+/// reads on both light and dark GTK themes (3:1 or better on each, see the
+/// tests), and a truer red than the salmon FAILED_RED, so the two don't blur.
+const REQUEST_RED: &str = "#f44336";
+/// The status line's colour when a command failed.
+const FAILED_RED: &str = "#e06c75";
+
+/// The stylesheet. `{failed}` and `{request}` are FAILED_RED and REQUEST_RED.
 const CSS: &str = "
 /* GTK4 draws no CSS border on an undecorated toplevel, so the frame goes on the content.
    @accent_bg_color isn't defined by GTK 4.18's own theme; this older name is, and
@@ -45,10 +55,15 @@ const CSS: &str = "
 .runbox-bar { padding: 6px; }
 .runbox-placeholder { opacity: 0.55; }
 .runbox-status { padding: 2px 8px 4px 8px; font-size: smaller; opacity: 0.75; }
-.runbox-status.failed { color: #e06c75; opacity: 1; }
-.runbox-status.requested { color: #e5c07b; opacity: 1; font-weight: bold; }
-.runbox-id { font-weight: bold; color: #e5c07b; padding: 0 4px; }
+.runbox-status.failed { color: {failed}; opacity: 1; }
+.runbox-status.requested { color: {request}; opacity: 1; font-weight: bold; }
+.runbox-id { font-weight: bold; color: {request}; padding: 0 4px; }
 ";
+
+fn css() -> String {
+    CSS.replace("{failed}", FAILED_RED)
+        .replace("{request}", REQUEST_RED)
+}
 /// The longest id the header shows in full; the title always has all of it.
 const ID_MAX_CHARS: i32 = 20;
 
@@ -75,6 +90,12 @@ struct State {
     request: Option<Request>,
     /// The request id this window shows. None for the plain popup.
     id: Option<String>,
+    /// Set while `runbox --attach` answers this request from another terminal
+    /// Its value is the attach process's pid. The window then runs nothing.
+    remote: Option<u32>,
+    /// A request window whose run is over. It closes as soon as its caller has
+    /// the result, and takes no new command or request in the meantime.
+    closing: bool,
 }
 
 /// A `runbox --request` caller waiting for the command it put in the box.
@@ -351,6 +372,48 @@ impl RunBox {
         }
     }
 
+    /// Show a request window without taking keyboard focus from whatever has it,
+    /// so typing that's going on elsewhere doesn't land in the command box. On
+    /// X11 the window opens on top and asks for attention (the taskbar entry
+    /// flashes). The first click on it gives it focus, with the command box ready
+    /// for Enter.
+    pub fn show_without_focus(&self) {
+        // The command box is the focus inside the window, ready for that click.
+        self.input.grab_focus();
+        if self.window.is_visible() {
+            // A reused window is already up: only ask for attention again.
+            x11_attention(&self.window, true);
+            return;
+        }
+        WidgetExt::realize(&self.window);
+        // _NET_WM_USER_TIME 0 tells the window manager not to focus the window
+        // when it maps (EWMH). muffin and mutter honour it. Must be set before
+        // the window maps.
+        set_no_focus_on_map(&self.window);
+        // Only the first map: a window restored from minimized is just a window.
+        let first_map = std::cell::Cell::new(true);
+        self.window.connect_map(move |window| {
+            if !first_map.replace(false) {
+                return;
+            }
+            let window = window.clone();
+            // After the window manager has taken the window, which it does on map.
+            glib::idle_add_local_once(move || x11_attention(&window, true));
+        });
+        // Once the user clicks it, it's an ordinary window again: not kept above.
+        self.window.connect_is_active_notify(|window| {
+            if window.is_active() {
+                x11_attention(window, false);
+            }
+        });
+        self.window.set_visible(true);
+    }
+
+    /// Close the window, the same as Esc when idle: a waiting request is declined.
+    pub fn close(&self) {
+        self.window.close();
+    }
+
     /// Put a command in the box for the user to review. It never runs without their Enter.
     pub fn request(&self, command: &str, request: Request) -> Result<(), &'static str> {
         {
@@ -361,7 +424,11 @@ impl RunBox {
             if state.request.is_some() {
                 return Err("another request is already waiting in runbox");
             }
+            if state.closing {
+                return Err("that runbox window is closing");
+            }
         }
+        let id = request.id.clone();
         self.state.borrow_mut().request = Some(request);
         let buffer = self.input.buffer();
         buffer.set_text(command);
@@ -369,8 +436,72 @@ impl RunBox {
         self.input.grab_focus();
         self.status.remove_css_class("failed");
         self.status.add_css_class("requested");
-        self.status.set_label(REQUEST_HINT);
+        self.status.set_label(&request_hint(&id));
         Ok(())
+    }
+
+    /// The command a waiting request would run (as edited so far), or None when
+    /// this window has no waiting request: none at all, already running, or
+    /// already claimed by `runbox --attach`.
+    pub fn waiting_command(&self) -> Option<String> {
+        let state = self.state.borrow();
+        if state.running.is_some() || state.remote.is_some() || state.request.is_none() {
+            return None;
+        }
+        drop(state);
+        command_from_input(&self.input_text())
+    }
+
+    /// `runbox --attach` takes this request. The window shows
+    /// that it's being answered elsewhere and stops taking Enter. Returns the
+    /// command to run, or None when there's nothing waiting to take.
+    pub fn claim_remote(&self, pid: u32) -> Option<String> {
+        let command = self.waiting_command()?;
+        {
+            let mut state = self.state.borrow_mut();
+            state.remote = Some(pid);
+            if let Some(request) = state.request.as_mut() {
+                request.run = Some(Started {
+                    header: String::new(),
+                    command: command.clone(),
+                    at: unix_now(),
+                });
+            }
+        }
+        self.input.set_sensitive(false);
+        self.run_button.set_sensitive(false);
+        self.status.remove_css_class("failed");
+        self.status.add_css_class("requested");
+        self.status.set_label(REMOTE_HINT);
+        Some(command)
+    }
+
+    /// The pid of the `runbox --attach` that claimed this request, if any.
+    pub fn remote_pid(&self) -> Option<u32> {
+        self.state.borrow().remote
+    }
+
+    /// `runbox --attach` is done with this request: answer the caller exactly as
+    /// a run in this window would, then close the window.
+    pub fn finish_remote(&self, output: &str, code: u8, status: Status) {
+        let request = {
+            let mut state = self.state.borrow_mut();
+            if state.remote.is_none() {
+                return;
+            }
+            state.remote = None;
+            state.request.take()
+        };
+        if let Some(request) = request {
+            let note = match status {
+                Status::Ran => format!("exit {code} (answered with runbox --attach)"),
+                Status::Declined => "declined (with runbox --attach)".to_string(),
+                Status::Killed => "the attach session ended mid-run".to_string(),
+            };
+            request.answer(output, code, &note, status);
+        }
+        self.notify(Event::Done);
+        self.window.close();
     }
 
     fn connect_signals(&self) {
@@ -468,8 +599,11 @@ impl RunBox {
     }
 
     fn run(&self) {
-        if self.is_running() {
-            return;
+        {
+            let state = self.state.borrow();
+            if state.running.is_some() || state.remote.is_some() || state.closing {
+                return;
+            }
         }
         let Some(command) = command_from_input(&self.input_text()) else {
             return;
@@ -543,20 +677,33 @@ impl RunBox {
             )
             .as_bytes(),
         );
-        self.answer_request(&outcome);
+        let closing = self.answer_request(&outcome);
         {
             let mut state = self.state.borrow_mut();
             state.running = None;
             state.close_armed_at = None;
+            state.closing = closing;
         }
-        self.set_busy(false, &format!("{}  ·  {IDLE_HINT}", outcome.describe()));
+        if closing {
+            self.set_busy(false, &format!("{}  ·  closing", outcome.describe()));
+            // Nothing more runs here: the window goes as soon as the caller has
+            // the result.
+            self.input.set_sensitive(false);
+            self.run_button.set_sensitive(false);
+        } else {
+            self.set_busy(false, &format!("{}  ·  {IDLE_HINT}", outcome.describe()));
+        }
         if outcome.succeeded() {
             self.status.remove_css_class("failed");
         } else {
             self.status.add_css_class("failed");
         }
         self.dump_for_tests();
-        self.notify(Event::Done);
+        // A closing window stays booked until it's gone (Event::Closed), so a new
+        // request can't take it over in the moment before it closes.
+        if !closing {
+            self.notify(Event::Done);
+        }
     }
 
     /// Hand a requested run's output (everything from its "$ command" line on,
@@ -565,7 +712,11 @@ impl RunBox {
     /// VTE draws a command's last output a little after the child exits. The
     /// "[exit N]" line is fed after all of it, so once that line is on screen the
     /// output above it is complete. Poll for it rather than guess a delay.
-    fn answer_request(&self, outcome: &Outcome) {
+    ///
+    /// Once the caller has its answer the window closes: a request window's job
+    /// is done. Returns true when that's under way, false when this run wasn't
+    /// a request's (the plain popup, which stays open).
+    fn answer_request(&self, outcome: &Outcome) -> bool {
         let header = self
             .state
             .borrow()
@@ -573,10 +724,10 @@ impl RunBox {
             .as_ref()
             .and_then(|r| r.run.as_ref().map(|run| run.header.clone()));
         let Some(header) = header else {
-            return;
+            return false;
         };
         let Some(request) = self.state.borrow_mut().request.take() else {
-            return;
+            return false;
         };
         self.status.remove_css_class("requested");
 
@@ -588,6 +739,7 @@ impl RunBox {
             Outcome::Signaled(_) => Status::Killed,
         };
         let terminal = self.terminal.clone();
+        let window = self.window.clone();
         let started_at = Instant::now();
         let mut request = Some(request);
         glib::timeout_add_local(Duration::from_millis(20), move || {
@@ -607,8 +759,12 @@ impl RunBox {
                     ),
                 }
             }
+            // The answer is with the caller now. The close handler finds no
+            // request left to answer, and tells the hub the window is gone.
+            window.close();
             glib::ControlFlow::Break
         });
+        true
     }
 
     /// While a command runs, keys go to the terminal so prompts can be answered.
@@ -734,6 +890,11 @@ fn window_title(id: Option<&str>) -> String {
     }
 }
 
+/// The status line of a window holding request `id`, waiting for the user.
+fn request_hint(id: &str) -> String {
+    format!("[{id}] requested: {REQUEST_HINT}")
+}
+
 /// The newest run in `buffer` that starts with `header`, up to the end of the
 /// buffer. For a run cut short, which never got its "[exit N]" line.
 fn run_so_far<'a>(buffer: &'a str, header: &str) -> Option<&'a str> {
@@ -780,6 +941,96 @@ fn move_on_x11(window: &gtk::ApplicationWindow, offset: (i32, i32)) {
     unsafe {
         let xdisplay = x11_display.xdisplay();
         (xlib.XMoveWindow)(xdisplay as _, x11_surface.xid(), x, y);
+    }
+}
+
+/// The X11 surface and display behind `window`, or None off X11 (or before the
+/// window is realized).
+fn x11_parts(
+    window: &gtk::ApplicationWindow,
+) -> Option<(gdk4_x11::X11Surface, gdk4_x11::X11Display)> {
+    use gdk4_x11::{X11Display, X11Surface};
+    let surface = window.surface()?;
+    let x11_surface = surface.downcast_ref::<X11Surface>()?.clone();
+    let x11_display = surface.display().downcast_ref::<X11Display>()?.clone();
+    Some((x11_surface, x11_display))
+}
+
+/// Ask the window manager not to focus `window` when it maps: _NET_WM_USER_TIME
+/// 0 (EWMH). GTK 4 dropped set_focus_on_map, which did the same. Off X11 this
+/// does nothing and the compositor decides.
+fn set_no_focus_on_map(window: &gtk::ApplicationWindow) {
+    if let Some((surface, _)) = x11_parts(window) {
+        surface.set_user_time(0);
+    }
+}
+
+/// The two `_NET_WM_STATE` changes `x11_attention` asks for: keep above (so a
+/// window that didn't take focus still opens on top) and demands attention (so
+/// its taskbar entry flashes). `on` adds both. Off just drops "above"; the window
+/// manager clears "demands attention" itself when the window gets focus.
+fn attention_states(on: bool) -> (i64, &'static [&'static str]) {
+    // _NET_WM_STATE_REMOVE = 0, _NET_WM_STATE_ADD = 1.
+    if on {
+        (
+            1,
+            &["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_DEMANDS_ATTENTION"],
+        )
+    } else {
+        (0, &["_NET_WM_STATE_ABOVE"])
+    }
+}
+
+/// Put a mapped `window` on top without focus and flash it (`on`), or let it
+/// be an ordinary window again. muffin stacks a window that was denied focus
+/// just below the focused one, so without "above" a request would open hidden
+/// behind what the user is typing in. Does nothing off X11.
+fn x11_attention(window: &gtk::ApplicationWindow, on: bool) {
+    use gdk4_x11::x11::xlib;
+    let Some((surface, display)) = x11_parts(window) else {
+        return;
+    };
+    let Ok(xlib) = xlib::Xlib::open() else {
+        return;
+    };
+    let (action, names) = attention_states(on);
+    // SAFETY: GDK's own display connection and a window id from a realized
+    // surface, on GTK's main thread. The event is a plain struct we fill in;
+    // XSendEvent copies it.
+    unsafe {
+        let xdisplay = display.xdisplay() as *mut xlib::Display;
+        let atom = |name: &str| {
+            let name = std::ffi::CString::new(name).expect("no NUL in an atom name");
+            (xlib.XInternAtom)(xdisplay, name.as_ptr(), xlib::False)
+        };
+        let mut data = xlib::ClientMessageData::new();
+        data.set_long(0, action);
+        for (i, name) in names.iter().enumerate() {
+            data.set_long(i + 1, atom(name) as i64);
+        }
+        // Source indication 2: a pager/tool, which window managers obey as is.
+        data.set_long(3, 2);
+        let mut event = xlib::XEvent {
+            client_message: xlib::XClientMessageEvent {
+                type_: xlib::ClientMessage,
+                serial: 0,
+                send_event: xlib::True,
+                display: xdisplay,
+                window: surface.xid(),
+                message_type: atom("_NET_WM_STATE"),
+                format: 32,
+                data,
+            },
+        };
+        let root = (xlib.XDefaultRootWindow)(xdisplay);
+        (xlib.XSendEvent)(
+            xdisplay,
+            root,
+            xlib::False,
+            xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+            &mut event,
+        );
+        (xlib.XFlush)(xdisplay);
     }
 }
 
@@ -849,7 +1100,7 @@ fn last_run<'a>(buffer: &'a str, header: &str, marker: &str) -> Option<&'a str> 
 
 fn install_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
+    provider.load_from_string(&css());
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -905,6 +1156,94 @@ mod tests {
     fn run_so_far_without_the_header_is_none() {
         assert_eq!(run_so_far("", "$ ls"), None);
         assert_eq!(run_so_far("$ lsblk\n", "$ ls"), None);
+    }
+
+    /// WCAG contrast ratio of two "#rrggbb" colours.
+    fn contrast(a: &str, b: &str) -> f64 {
+        fn luminance(hex: &str) -> f64 {
+            let hex = hex.trim_start_matches('#');
+            let channel = |i: usize| {
+                let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+        }
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    // Window backgrounds of the GTK 4 themes runbox meets: GTK's own light and
+    // dark, Adwaita, and Mint-Y light and dark (Cinnamon).
+    const LIGHT_BACKGROUNDS: &[&str] = &["#ffffff", "#fafafa", "#f6f5f4", "#f0f0f0"];
+    const DARK_BACKGROUNDS: &[&str] = &["#1e1e1e", "#242424", "#2e2e2e", "#353535", "#383838"];
+
+    #[test]
+    fn request_red_reads_on_light_and_dark_themes() {
+        // 3:1 is the WCAG bar for bold text.
+        for bg in LIGHT_BACKGROUNDS.iter().chain(DARK_BACKGROUNDS) {
+            let ratio = contrast(REQUEST_RED, bg);
+            assert!(ratio >= 3.0, "{REQUEST_RED} on {bg}: {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn request_red_is_red_and_not_the_old_yellow() {
+        let hex = REQUEST_RED.trim_start_matches('#');
+        let c = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+        let (r, g, b) = (c(0), c(2), c(4));
+        assert!(
+            r > 200 && g < 100 && b < 100,
+            "{REQUEST_RED} isn't a clear red"
+        );
+        assert_ne!(
+            REQUEST_RED, FAILED_RED,
+            "a request mustn't look like a failure"
+        );
+        assert!(!css().contains("#e5c07b"), "the old pale yellow is gone");
+    }
+
+    #[test]
+    fn stylesheet_has_the_colours_filled_in() {
+        let css = css();
+        assert!(!css.contains("{request}"));
+        assert!(!css.contains("{failed}"));
+        assert!(css.contains(&format!(
+            ".runbox-id {{ font-weight: bold; color: {REQUEST_RED};"
+        )));
+        assert!(css.contains(&format!(
+            ".runbox-status.requested {{ color: {REQUEST_RED}; opacity: 1; font-weight: bold; }}"
+        )));
+        assert!(css.contains(&format!(".runbox-status.failed {{ color: {FAILED_RED};")));
+    }
+
+    #[test]
+    fn request_status_line_names_the_request() {
+        assert_eq!(
+            request_hint("mac-wipe"),
+            format!("[mac-wipe] requested: {REQUEST_HINT}")
+        );
+        assert!(request_hint("r1").starts_with("[r1] requested: check it"));
+        // The longest id the CLI takes still goes in whole.
+        let long = "a".repeat(32);
+        assert!(request_hint(&long).starts_with(&format!("[{long}]")));
+    }
+
+    #[test]
+    fn attention_on_raises_and_flashes_off_only_lowers() {
+        let (action, states) = attention_states(true);
+        assert_eq!(action, 1, "_NET_WM_STATE_ADD");
+        assert_eq!(
+            states,
+            ["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_DEMANDS_ATTENTION"]
+        );
+        let (action, states) = attention_states(false);
+        assert_eq!(action, 0, "_NET_WM_STATE_REMOVE");
+        // An EWMH client message carries at most two states.
+        assert_eq!(states, ["_NET_WM_STATE_ABOVE"]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 name: ci
-# Format, lint, unit tests, release build and the real X11 GUI test.
+# Format, lint, unit tests, release build, the real X11 GUI test and the attach test.
 #
 # One unprivileged job: no secrets, no pull_request_target. PR code runs here,
 # which is safe only because the job has nothing to leak. Keep it that way.
@@ -43,7 +43,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             git nodejs libgtk-4-dev libvte-2.91-gtk4-dev librsvg2-common pkg-config \
             xvfb xdotool x11-utils x11-apps wmctrl muffin cinnamon-settings-daemon dbus \
-            desktop-file-utils libglib2.0-bin
+            desktop-file-utils libglib2.0-bin python3
           pkg-config --modversion gtk4 vte-2.91-gtk4
 
       - name: Checkout
@@ -78,6 +78,11 @@ jobs:
           # desktop budget.
           RUNBOX_STARTUP_BUDGET_MS: "1500"
         run: tests/gui_xvfb.sh target/release/runbox
+
+      # runbox --attach answered from a pty with no session bus address, like an
+      # ssh login. Same rule: exit 77 (SKIPPED) fails this step. No escapes.
+      - name: Attach test (Xvfb + private bus + pty)
+        run: python3 tests/attach_e2e.py target/release/runbox
 
       # Runs on failure and cancel too, so a dead job doesn't leave target/ behind.
       - name: Free build output
