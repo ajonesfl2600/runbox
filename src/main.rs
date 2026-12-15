@@ -42,6 +42,9 @@ const APP_ID: &str = "io.github.ajonesfl2600.runbox";
 const SERVE_ARG: &str = "--serve-requests";
 /// How long a window process started for a request waits for it before quitting.
 const SERVE_GRACE: Duration = Duration::from_secs(10);
+/// A synchronous socket call should never wait forever for the GTK main loop. An
+/// async --request is different: its answer arrives only after the user decides.
+const SOCKET_DISPATCH_TIMEOUT: Duration = Duration::from_secs(600);
 
 const USAGE: &str = "usage:
   runbox                    open the popup
@@ -71,6 +74,31 @@ struct Hub {
     registry: Registry,
     /// Request windows, by their current request id.
     windows: Vec<(String, ui::RunBox)>,
+}
+
+fn socket_timeout_for(args: &[String]) -> Option<Duration> {
+    match cli::parse(args) {
+        Invocation::Request(_) => None,
+        _ => Some(SOCKET_DISPATCH_TIMEOUT),
+    }
+}
+
+fn socket_receive(
+    rx: std::sync::mpsc::Receiver<(i32, String, String)>,
+    timeout: Option<Duration>,
+) -> (i32, String, String) {
+    match timeout {
+        Some(limit) => rx.recv_timeout(limit).unwrap_or((
+            1,
+            String::new(),
+            "runbox: socket dispatch timeout".to_string(),
+        )),
+        None => rx.recv().unwrap_or((
+            1,
+            String::new(),
+            "runbox: socket dispatcher stopped".to_string(),
+        )),
+    }
 }
 
 impl Hub {
@@ -257,15 +285,13 @@ fn main() -> glib::ExitCode {
             glib::ControlFlow::Continue
         });
         match socket::serve(move |args| {
+            let timeout = socket_timeout_for(&args);
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = args_tx.send((args, tx));
-            // Synchronous calls answer immediately; an async --request answers when the
-            // run finishes (Request::answer sends through the same tx).
-            rx.recv_timeout(Duration::from_secs(600)).unwrap_or((
-                1,
-                String::new(),
-                "runbox: socket dispatch timeout".to_string(),
-            ))
+            // Synchronous calls answer immediately. An async --request has no caller-side
+            // deadline: like the D-Bus path, it waits while the request is waiting for the
+            // user, then while the command runs. Request::answer sends through the same tx.
+            socket_receive(rx, timeout)
         }) {
             Ok(()) => {
                 // We bound the shared socket: this process IS the cross-user hub. Hold the
@@ -1014,6 +1040,36 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_request_has_no_dispatch_deadline() {
+        let request = vec!["--request".to_string(), "echo hello".to_string()];
+        assert_eq!(socket_timeout_for(&request), None);
+
+        let list = vec!["--list".to_string()];
+        assert_eq!(socket_timeout_for(&list), Some(SOCKET_DISPATCH_TIMEOUT));
+    }
+
+    #[test]
+    fn socket_request_waits_for_a_late_answer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = tx.send((0, "out".to_string(), "err".to_string()));
+        });
+        assert_eq!(
+            socket_receive(rx, None),
+            (0, "out".to_string(), "err".to_string())
+        );
+    }
+
+    #[test]
+    fn synchronous_socket_receive_keeps_its_deadline() {
+        let (_tx, rx) = std::sync::mpsc::channel::<(i32, String, String)>();
+        let got = socket_receive(rx, Some(Duration::ZERO));
+        assert_eq!(got.0, 1);
+        assert_eq!(got.2, "runbox: socket dispatch timeout");
+    }
 
     #[test]
     fn relative_output_file_starts_in_the_callers_folder() {
