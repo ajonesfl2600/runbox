@@ -29,7 +29,7 @@ if [[ "${1:-}" != "--inner" ]]; then
         dbus-run-session -- "$0" --inner "$BIN" "$WORK"
     rc=$?
     kill "$XPID" 2>/dev/null; wait "$XPID" 2>/dev/null
-    rm -rf "$WORK"
+    if [[ -n "${RUNBOX_GUI_KEEP:-}" ]]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
     exit $rc
 fi
 
@@ -60,6 +60,13 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 TEST_HOME="$WORK/home dir"
 INSTALLED_DESKTOP="$TEST_HOME/.local/share/applications/$APP_ID.desktop"
 export XDG_DATA_HOME="$TEST_HOME/.local/share"
+# A private request socket. Without it every runbox here talks to the shared hub
+# at /run/runbox/hub.sock, which is the real desktop's runbox, so the test's
+# requests would pop up on the logged-in desktop.
+export RUNBOX_SOCKET="$WORK/hub.sock"
+case "$RUNBOX_SOCKET" in
+    /run/runbox/*) echo "FAIL  RUNBOX_SOCKET points at the shared hub, refusing to run" >&2; exit 1 ;;
+esac
 install_twice() {
     for _ in 1 2; do
         HOME="$TEST_HOME" "$REPO/install.sh" "$BIN" >>"$WORK/install.log" 2>&1 || return 1
@@ -524,7 +531,17 @@ wait_rc() {
 # exits it belongs to PID 1. In a CI job container PID 1 is `tail -f /dev/null`,
 # which never reaps, so an exited window process lingers there as a zombie that
 # `pgrep -x runbox` still matches. A desktop session's init reaps it at once.
-live_runbox() { ps -C runbox -o pid=,stat= --sort=start_time | awk '$2 !~ /^Z/ { print $1 }'; }
+#
+# Only this test's own runbox processes count: each one inherits the private
+# RUNBOX_SOCKET. A real runbox on the same machine (the desktop's own hub, any
+# account) doesn't carry it, so it's never listed, never counted and never stopped.
+ours() { tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | grep -qxF "RUNBOX_SOCKET=$RUNBOX_SOCKET"; }
+live_runbox() {
+    local pid
+    for pid in $(ps -C runbox -o pid=,stat= --sort=start_time | awk '$2 !~ /^Z/ { print $1 }'); do
+        ours "$pid" && echo "$pid"
+    done
+}
 window_pid() { live_runbox | tail -n 1; }
 
 # live_runbox itself: it must still see a live runbox and must drop one that has
@@ -538,6 +555,10 @@ echo "      exited orphan runbox $FAKE_ORPHAN: state $(ps -o stat= -p "$FAKE_ORP
 check "live_runbox lists a live runbox process" 'grep -qx "$FAKE_LIVE" <<<"$(live_runbox)"'
 check "live_runbox drops an orphan that exited (zombie or reaped)" '! grep -qx "$FAKE_ORPHAN" <<<"$(live_runbox)"'
 kill "$FAKE_LIVE"; wait "$FAKE_LIVE" 2>/dev/null
+env -u RUNBOX_SOCKET "$WORK/fake-bin/runbox" 30 & FAKE_OTHER=$!
+sleep 0.3
+check "live_runbox ignores a runbox that isn't this test's (the real desktop one)" '! grep -qx "$FAKE_OTHER" <<<"$(live_runbox)"'
+kill "$FAKE_OTHER"; wait "$FAKE_OTHER" 2>/dev/null
 check "live_runbox drops a runbox that was killed" '! grep -qx "$FAKE_LIVE" <<<"$(live_runbox)"'
 
 # Cold start: no window open, the request opens one and gets the answer back.
@@ -840,11 +861,18 @@ check "multi: every request window closed" '[[ "$(window_count)" == 0 ]]'
 # ---------------------------------------------------------------------------
 # Launch the way the menu does: through the INSTALLED .desktop file, with a PATH
 # that doesn't include ~/.local/bin.
-# Request windows now close themselves, so the window process the requests
-# started can still be inside its 10 s startup grace here. Let it exit, or the
-# launch below would open its window in that process, not the installed one.
+# The window process that owns the request socket stays up with no window open,
+# so other accounts can still reach it (the hub holds itself). Prove it's exactly
+# that one process and that it still answers, then stop it. Otherwise the launch
+# below would open its window in that process, not the installed binary.
+sleep 1
+HUB_PIDS=$(live_runbox)
+echo "      test runbox processes with no window open: $(echo $HUB_PIDS)"
+check "with every window gone, only the request hub is left, still listening" \
+    '[[ "$(echo "$HUB_PIDS" | grep -c .)" == 1 && -S "$RUNBOX_SOCKET" ]] && "$BIN" --list | grep -qx "no open requests"'
+[[ -n "$HUB_PIDS" ]] && kill $HUB_PIDS 2>/dev/null
 for _ in $(seq 150); do [[ -z "$(live_runbox)" ]] && break; sleep 0.1; done
-check "no runbox process left once every request window is gone" '[[ -z "$(live_runbox)" ]]'
+check "no runbox process left once the hub is stopped" '[[ -z "$(live_runbox)" ]]'
 check "no window before the .desktop launch" '[[ "$(window_count)" == 0 ]]'
 env PATH=/usr/bin:/bin gio launch "$INSTALLED_DESKTOP" >"$WORK/gio.log" 2>&1
 GIO_RC=$?

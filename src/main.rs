@@ -15,6 +15,7 @@ mod cli;
 mod registry;
 mod result;
 mod runner;
+mod socket;
 mod ui;
 
 use std::cell::RefCell;
@@ -110,14 +111,44 @@ fn main() -> glib::ExitCode {
             }
             // No window process means nothing is open. Don't start one to say so.
             Invocation::List => {
+                // H2: cross-user list goes over the shared socket (the per-user D-Bus
+                // name check below would say "nothing open" for another uid).
+                if socket::socket_live()
+                    && let Ok((code, out, err)) = socket::call(&args)
+                {
+                    print!("{out}");
+                    eprint!("{err}");
+                    return glib::ExitCode::from(u8::try_from(code).unwrap_or(1));
+                }
                 if !window_process_running().unwrap_or(false) {
                     println!("no open requests");
                     return glib::ExitCode::SUCCESS;
                 }
             }
-            Invocation::Request(_) => {
-                // The caller must stay a separate process from the window, or it would
-                // only return when the window closes. Start the window process first.
+            Invocation::Request(req) => {
+                // H2: when the shared socket is live, call the primary over it (works
+                // cross-user, where the per-user D-Bus session bus cannot reach it).
+                if socket::socket_live() {
+                    match socket::call(&args) {
+                        Ok((code, out, err)) => {
+                            let (err, full) = split_full_output(&err);
+                            if let (Some(path), Some(full)) = (&req.output_file, full)
+                                && let Err(why) = result::write_private_file(path, full)
+                            {
+                                eprintln!("runbox: can't write --output-file: {why}");
+                            }
+                            print!("{out}");
+                            eprint!("{err}");
+                            return glib::ExitCode::from(u8::try_from(code).unwrap_or(1));
+                        }
+                        Err(e) => {
+                            eprintln!("runbox: {e}");
+                            return glib::ExitCode::from(request_exit::NOT_RUN);
+                        }
+                    }
+                }
+                // Same-user fallback: the caller must stay a separate process from the
+                // window, or it would only return when the window closes.
                 if let Err(err) = ensure_window_process() {
                     eprintln!("runbox: {err}");
                     return glib::ExitCode::from(request_exit::NOT_RUN);
@@ -126,7 +157,7 @@ fn main() -> glib::ExitCode {
             Invocation::Open => {}
             // Runs here, in this terminal: it talks to the window process through
             // the hidden --attach-* calls below.
-            Invocation::Attach(id) => return attach_here(id),
+            Invocation::Attach { id, command_file } => return attach_here(id, command_file),
             // Nothing is open when there's no window process: say so, don't start one.
             Invocation::AttachList => {
                 if !window_process_running().unwrap_or(false) {
@@ -151,6 +182,7 @@ fn main() -> glib::ExitCode {
 
     // GApplication keeps one instance: later launches hand their arguments to it.
     let hub: Rc<RefCell<Hub>> = Rc::default();
+    let hub_socket = hub.clone(); // H2: the socket poller's own handle (hub moves into the closure below)
     app.connect_command_line(move |app, caller| {
         let args: Vec<String> = caller
             .arguments()
@@ -180,9 +212,11 @@ fn main() -> glib::ExitCode {
                 caller.print_literal(&attach_list_text(&hub.borrow()));
                 glib::ExitCode::SUCCESS
             }
-            Invocation::AttachClaim { id, pid } => attach_claim(&hub, &id, pid, caller),
+            Invocation::AttachClaim { id, pid, edited } => {
+                attach_claim(&hub, &id, pid, edited, caller)
+            }
             Invocation::AttachDone { id, outcome } => attach_done(&hub, &id, outcome, caller),
-            Invocation::Attach(_) => {
+            Invocation::Attach { .. } => {
                 caller.printerr_literal("runbox: --attach runs in your own terminal, not here\n");
                 glib::ExitCode::from(request_exit::USAGE)
             }
@@ -197,7 +231,198 @@ fn main() -> glib::ExitCode {
         }
     });
 
+    // Shared unix socket so another uid (a confined agent account)
+    // can reach this primary even though the D-Bus session bus is per-user. The dispatch
+    // marshals onto the GTK main loop and reuses the same hub logic. Synchronous calls
+    // (list / attach-*) answer directly; an async --request holds the connection open
+    // until the run finishes (see dispatch_socket).
+    if serving {
+        // H2: a Send channel carries socket requests to a main-loop poller (the hub is Rc,
+        // not Send, so it stays on the main thread). The socket worker only sends args.
+        let (args_tx, args_rx) = std::sync::mpsc::channel::<(
+            Vec<String>,
+            std::sync::mpsc::Sender<(i32, String, String)>,
+        )>();
+        let hub_clone = hub_socket.clone();
+        let app_clone = app.clone();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            while let Ok((args, tx)) = args_rx.try_recv() {
+                dispatch_socket(
+                    &args,
+                    &Rc::downgrade(&hub_clone),
+                    &app_clone.downgrade(),
+                    tx,
+                );
+            }
+            glib::ControlFlow::Continue
+        });
+        match socket::serve(move |args| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = args_tx.send((args, tx));
+            // Synchronous calls answer immediately; an async --request answers when the
+            // run finishes (Request::answer sends through the same tx).
+            rx.recv_timeout(Duration::from_secs(600)).unwrap_or((
+                1,
+                String::new(),
+                "runbox: socket dispatch timeout".to_string(),
+            ))
+        }) {
+            Ok(()) => {
+                // We bound the shared socket: this process IS the cross-user hub. Hold the
+                // application forever so it keeps listening with no window open. Without
+                // this the SERVE_GRACE hold expires, the process exits, and the socket goes
+                // stale (connect refused) - which closed the cross-user path.
+                std::mem::forget(app.hold());
+            }
+            Err(_) => {
+                // Another primary owns the socket, or this uid cannot bind it. The
+                // same-user D-Bus path still works; cross-user needs a group-capable
+                // primary. Not an error worth printing on every client launch.
+            }
+        }
+    }
+
     app.run()
+}
+
+/// Socket-side dispatch (H2). Runs on the GTK main loop. Sends (code, stdout, stderr)
+/// to `tx` — immediately for synchronous calls, or later via Request::answer for a request.
+fn dispatch_socket(
+    args: &[String],
+    hub_weak: &std::rc::Weak<RefCell<Hub>>,
+    app_weak: &glib::WeakRef<gtk::Application>,
+    tx: std::sync::mpsc::Sender<(i32, String, String)>,
+) {
+    let send_tx = tx.clone();
+    let send = move |r: (i32, String, String)| {
+        let _ = send_tx.send(r);
+    };
+    let Some(hub) = hub_weak.upgrade() else {
+        return send((1, String::new(), "runbox: primary gone".to_string()));
+    };
+    match cli::parse(args) {
+        // Same text as the session-bus path, newline included.
+        Invocation::List => send((
+            0,
+            format!("{}\n", hub.borrow().registry.list_text(unix_now())),
+            String::new(),
+        )),
+        Invocation::AttachList => send((0, attach_list_text(&hub.borrow()), String::new())),
+        Invocation::AttachClaim { id, pid, edited } => {
+            let Some(window) = hub.borrow().window(&id) else {
+                return send((
+                    1,
+                    String::new(),
+                    format!("runbox: no request named {id} is open\n"),
+                ));
+            };
+            let Some(command) = window.claim_remote(pid, edited) else {
+                return send((
+                    1,
+                    String::new(),
+                    format!("runbox: request {id} isn't waiting\n"),
+                ));
+            };
+            hub.borrow_mut().registry.set_state(&id, State::Running);
+            arm_attach_watch(&window, &id, pid);
+            send((0, command, String::new()));
+        }
+        Invocation::AttachDone { id, outcome } => {
+            let Some(window) = hub.borrow().window(&id) else {
+                return send((
+                    1,
+                    String::new(),
+                    format!("runbox: no request named {id} is open\n"),
+                ));
+            };
+            let (output, code, status) = match outcome {
+                cli::AttachOutcome::Declined => (
+                    String::new(),
+                    request_exit::NOT_RUN,
+                    result::Status::Declined,
+                ),
+                cli::AttachOutcome::Ran { code, path } => {
+                    (read_and_remove(&path), code, result::Status::Ran)
+                }
+                cli::AttachOutcome::Killed { code, path } => {
+                    (read_and_remove(&path), code, result::Status::Killed)
+                }
+            };
+            window.finish_remote(&output, code, status);
+            send((0, String::new(), String::new()));
+        }
+        Invocation::Request(req) => {
+            let Some(app) = app_weak.upgrade() else {
+                return send((1, String::new(), "runbox: no application".to_string()));
+            };
+            let now = unix_now();
+            let booked = {
+                let mut h = hub.borrow_mut();
+                let slot = match pick_slot(&mut h, req.id.as_deref()) {
+                    Ok(s) => s,
+                    Err(why) => {
+                        return send((
+                            request_exit::BUSY as i32,
+                            String::new(),
+                            format!("runbox: busy: {why}\n"),
+                        ));
+                    }
+                };
+                match h.registry.open(req.id.clone(), &req.command, now) {
+                    Ok(id) => (id, slot),
+                    Err(why) => {
+                        return send((
+                            request_exit::BUSY as i32,
+                            String::new(),
+                            format!("runbox: busy: {why}\n"),
+                        ));
+                    }
+                }
+            };
+            let (id, slot) = booked;
+            let runbox = match slot {
+                Slot::Reuse(r) => {
+                    r.set_id(&id);
+                    r
+                }
+                Slot::New => {
+                    let offset = hub.borrow().registry.offset(&id).unwrap_or((0, 0));
+                    let r = ui::RunBox::new(&app, Some(&id), request_watcher(&hub));
+                    r.place_at_offset(offset);
+                    r
+                }
+            };
+            hub.borrow_mut().windows.push((id.clone(), runbox.clone()));
+            // The result returns over the socket when the run finishes (Request::answer).
+            let request = ui::Request::new_socket(
+                id.clone(),
+                req.command.clone(),
+                req.json,
+                req.output_file.clone(),
+                now,
+                tx.clone(),
+            );
+            match runbox.request(&req.command, request) {
+                Ok(()) => {
+                    runbox.show_without_focus();
+                }
+                Err(why) => {
+                    hub.borrow_mut().forget(&id);
+                    runbox.close();
+                    send((
+                        request_exit::BUSY as i32,
+                        String::new(),
+                        format!("runbox: busy: {why}\n"),
+                    ));
+                }
+            }
+        }
+        _ => send((
+            request_exit::USAGE as i32,
+            String::new(),
+            "runbox: unsupported socket invocation\n".to_string(),
+        )),
+    }
 }
 
 /// The plain popup, made when it isn't open.
@@ -455,25 +680,10 @@ fn attach_paths(id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     )
 }
 
-fn attach_claim(
-    hub: &Rc<RefCell<Hub>>,
-    id: &str,
-    pid: u32,
-    caller: &gio::ApplicationCommandLine,
-) -> glib::ExitCode {
-    let Some(window) = hub.borrow().window(id) else {
-        caller.printerr_literal(&format!("runbox: no request named {id} is open\n"));
-        return glib::ExitCode::FAILURE;
-    };
-    let Some(command) = window.claim_remote(pid) else {
-        caller.printerr_literal(&format!(
-            "runbox: request {id} isn't waiting (it's running, done, or already taken)\n"
-        ));
-        return glib::ExitCode::FAILURE;
-    };
-    hub.borrow_mut().registry.set_state(id, State::Running);
-    // If the attach process dies without reporting (the ssh session dropped), end
-    // the request as killed with whatever the run recorded, so its caller never hangs.
+/// Watch a claimed request's attaching process: if it dies without reporting (the
+/// ssh session dropped), end the request as killed with whatever the run recorded,
+/// so its caller never hangs. Used by both the D-Bus and the shared-socket claim paths.
+fn arm_attach_watch(window: &ui::RunBox, id: &str, pid: u32) {
     let id_owned = id.to_string();
     let weak = window.clone();
     glib::timeout_add_local(ATTACH_WATCH, move || {
@@ -492,6 +702,29 @@ fn attach_claim(
         weak.finish_remote(&output, 129, result::Status::Killed);
         glib::ControlFlow::Break
     });
+}
+
+fn attach_claim(
+    hub: &Rc<RefCell<Hub>>,
+    id: &str,
+    pid: u32,
+    edited: Option<String>,
+    caller: &gio::ApplicationCommandLine,
+) -> glib::ExitCode {
+    let Some(window) = hub.borrow().window(id) else {
+        caller.printerr_literal(&format!("runbox: no request named {id} is open\n"));
+        return glib::ExitCode::FAILURE;
+    };
+    let Some(command) = window.claim_remote(pid, edited) else {
+        caller.printerr_literal(&format!(
+            "runbox: request {id} isn't waiting (it's running, done, or already taken)\n"
+        ));
+        return glib::ExitCode::FAILURE;
+    };
+    hub.borrow_mut().registry.set_state(id, State::Running);
+    // If the attach process dies without reporting (the ssh session dropped), end
+    // the request as killed with whatever the run recorded, so its caller never hangs.
+    arm_attach_watch(&window, id, pid);
     caller.print_literal(&command);
     glib::ExitCode::SUCCESS
 }
@@ -531,6 +764,15 @@ fn attach_done(
     glib::ExitCode::SUCCESS
 }
 
+/// Socket answers for --output-file carry the full output after a US in stderr.
+/// Returns (stderr to print, full output if present).
+fn split_full_output(err: &str) -> (&str, Option<&str>) {
+    match err.split_once(socket::US) {
+        Some((e, full)) => (e, Some(full)),
+        None => (err, None),
+    }
+}
+
 fn read_and_remove(path: &str) -> String {
     let text = std::fs::read(path)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -541,8 +783,16 @@ fn read_and_remove(path: &str) -> String {
 
 /// One `runbox --attach-*` call to the window process, from this terminal. An ssh
 /// session may not have the session bus address set; it's the same user, so the
-/// user bus under XDG_RUNTIME_DIR is the one.
-fn attach_call(args: &[&str]) -> Result<std::process::Output, String> {
+/// user bus under XDG_RUNTIME_DIR is the one. Cross-user (H2): when the shared socket
+/// is live, call it directly instead of the session bus. Returns (success, stdout, stderr).
+fn attach_call(args: &[&str]) -> Result<(bool, String, String), String> {
+    if socket::socket_live() {
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        if let Ok((code, out, err)) = socket::call(&owned) {
+            return Ok((code == 0, out, err));
+        }
+        // socket present but call failed: fall through to the subprocess path
+    }
     let exe = std::env::current_exe().map_err(|e| format!("can't find runbox itself: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null());
@@ -554,24 +804,78 @@ fn attach_call(args: &[&str]) -> Result<std::process::Output, String> {
             format!("unix:path={}/bus", Path::new(&dir).display()),
         );
     }
-    cmd.output()
-        .map_err(|e| format!("couldn't run runbox: {e}"))
+    let out = cmd
+        .output()
+        .map_err(|e| format!("couldn't run runbox: {e}"))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
 }
 
-fn read_answer() -> Option<String> {
+fn read_answer(tty: bool) -> Option<String> {
     let mut line = String::new();
-    match std::io::stdin().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line),
+    // When the edited command was piped in on stdin (--command-file -), the confirm
+    // is read from the controlling terminal instead, so a piped edit still confirms.
+    // The normal path reads stdin unbuffered, exactly as before: the run's command
+    // inherits this same stdin, so a read-ahead buffer here could swallow its input.
+    if tty {
+        use std::io::BufRead;
+        let f = std::fs::File::open("/dev/tty").ok()?;
+        let mut reader = std::io::BufReader::new(f);
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    } else {
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
     }
 }
 
-fn attach_here(want: Option<String>) -> glib::ExitCode {
+fn attach_here(want: Option<String>, command_file: Option<String>) -> glib::ExitCode {
     use std::io::Write;
+    // runbox#18: an edited command to run (and record) instead of the one as sent.
+    // Read it before claiming so the claim records it. `-` reads it from stdin, and
+    // the confirm then reads /dev/tty so a piped edit still confirms interactively.
+    let from_stdin = command_file.as_deref() == Some("-");
+    let edited: Option<String> = match command_file.as_deref() {
+        None => None,
+        Some("-") => {
+            use std::io::Read;
+            let mut s = String::new();
+            if std::io::stdin().read_to_string(&mut s).is_err() {
+                eprintln!("runbox: couldn't read the edited command from stdin");
+                return glib::ExitCode::FAILURE;
+            }
+            Some(s)
+        }
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("runbox: couldn't read --command-file {path}: {e}");
+                return glib::ExitCode::FAILURE;
+            }
+        },
+    };
+    let edited = match edited {
+        Some(s) => {
+            let s = s.trim_end_matches('\n').to_string();
+            if s.trim().is_empty() {
+                eprintln!("runbox: the edited command is empty");
+                return glib::ExitCode::FAILURE;
+            }
+            Some(s)
+        }
+        None => None,
+    };
     let listed = match attach_call(&["--attach-list"]) {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Ok(out) => {
-            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        Ok((true, out, _)) => out,
+        Ok((_, _, err)) => {
+            eprint!("{err}");
             return glib::ExitCode::FAILURE;
         }
         Err(e) => {
@@ -605,7 +909,7 @@ fn attach_here(want: Option<String>) -> glib::ExitCode {
             loop {
                 print!("{}", attach::menu_text(&entries, unix_now()));
                 let _ = std::io::stdout().flush();
-                let Some(line) = read_answer() else {
+                let Some(line) = read_answer(from_stdin) else {
                     return glib::ExitCode::SUCCESS;
                 };
                 match attach::parse_pick(&line, &entries) {
@@ -618,10 +922,14 @@ fn attach_here(want: Option<String>) -> glib::ExitCode {
     };
 
     let pid = std::process::id().to_string();
-    let command = match attach_call(&["--attach-claim", &id, &pid]) {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Ok(out) => {
-            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    let mut claim_args: Vec<&str> = vec!["--attach-claim", &id, &pid];
+    if let Some(ed) = edited.as_deref() {
+        claim_args.push(ed);
+    }
+    let command = match attach_call(&claim_args) {
+        Ok((true, out, _)) => out,
+        Ok((_, _, err)) => {
+            eprint!("{err}");
             return glib::ExitCode::FAILURE;
         }
         Err(e) => {
@@ -634,7 +942,7 @@ fn attach_here(want: Option<String>) -> glib::ExitCode {
         print!("{}", attach::confirm_text(&command));
         let _ = std::io::stdout().flush();
         // No answer at all (end of input) is a no.
-        let Some(line) = read_answer() else {
+        let Some(line) = read_answer(from_stdin) else {
             break false;
         };
         match attach::parse_answer(&line) {
@@ -647,7 +955,7 @@ fn attach_here(want: Option<String>) -> glib::ExitCode {
         let done = attach_call(&["--attach-done", &id, "declined"]);
         println!("Declined. The caller gets 125.");
         return match done {
-            Ok(out) if out.status.success() => glib::ExitCode::SUCCESS,
+            Ok((true, _, _)) => glib::ExitCode::SUCCESS,
             _ => glib::ExitCode::FAILURE,
         };
     }
@@ -682,8 +990,8 @@ fn attach_here(want: Option<String>) -> glib::ExitCode {
     let code_text = code.to_string();
     let out_text = out_path.display().to_string();
     match attach_call(&["--attach-done", &id, kind, &code_text, &out_text]) {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => eprint!("{}", String::from_utf8_lossy(&out.stderr)),
+        Ok((true, _, _)) => {}
+        Ok((_, _, err)) => eprint!("{err}"),
         Err(e) => eprintln!("runbox: {e}"),
     }
     let _ = std::fs::remove_file(&log);
@@ -714,6 +1022,33 @@ mod tests {
         assert_eq!(
             resolve(Some(cwd), "logs/out.txt"),
             "/home/me/work/logs/out.txt"
+        );
+    }
+
+    #[test]
+    fn socket_answer_splits_off_the_full_output() {
+        let err = format!("runbox: ran\n{}$ seq 1 2\n1\n2\n", socket::US);
+        assert_eq!(
+            split_full_output(&err),
+            ("runbox: ran\n", Some("$ seq 1 2\n1\n2\n"))
+        );
+    }
+
+    #[test]
+    fn socket_answer_without_output_file_is_plain_stderr() {
+        assert_eq!(
+            split_full_output("runbox: declined\n"),
+            ("runbox: declined\n", None)
+        );
+        assert_eq!(split_full_output(""), ("", None));
+    }
+
+    #[test]
+    fn socket_answer_keeps_a_separator_inside_the_output() {
+        let err = format!("runbox: ran\n{u}a{u}b", u = socket::US);
+        assert_eq!(
+            split_full_output(&err),
+            ("runbox: ran\n", Some(&*format!("a{}b", socket::US)))
         );
     }
 

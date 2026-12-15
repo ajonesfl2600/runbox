@@ -12,14 +12,21 @@ pub enum Invocation {
     List,
     Help,
     Request(Req),
-    /// `runbox --attach [ID]`: answer a waiting request from this terminal.
-    Attach(Option<String>),
+    /// `runbox --attach [ID] [--command-file PATH]`: answer a waiting request from
+    /// this terminal. `--command-file` supplies an edited command to run instead of
+    /// the one as sent (`-` reads it from stdin); the result records the edited command.
+    Attach {
+        id: Option<String>,
+        command_file: Option<String>,
+    },
     /// The window process's side of --attach. Not in the usage text: only
     /// `runbox --attach` sends these.
     AttachList,
     AttachClaim {
         id: String,
         pid: u32,
+        /// An edited command to run (and record) instead of the one as sent.
+        edited: Option<String>,
     },
     AttachDone {
         id: String,
@@ -52,7 +59,12 @@ pub fn parse(args: &[String]) -> Invocation {
         match args[0].as_str() {
             "--help" | "-h" => return Invocation::Help,
             "--list" => return Invocation::List,
-            "--attach" => return Invocation::Attach(None),
+            "--attach" => {
+                return Invocation::Attach {
+                    id: None,
+                    command_file: None,
+                };
+            }
             "--attach-list" => return Invocation::AttachList,
             _ => {}
         }
@@ -124,18 +136,45 @@ pub fn parse(args: &[String]) -> Invocation {
 fn parse_attach(args: &[String]) -> Option<Invocation> {
     let bad = || Some(Invocation::Bad(args.join(" ")));
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    match a.as_slice() {
-        ["--attach", id] => {
-            if valid_id(id) {
-                Some(Invocation::Attach(Some(id.to_string())))
-            } else {
-                bad()
+
+    // `--attach [ID] [--command-file PATH]` in any order of the two optionals.
+    if a.first() == Some(&"--attach") {
+        let mut id: Option<String> = None;
+        let mut command_file: Option<String> = None;
+        let mut i = 1;
+        while i < a.len() {
+            match a[i] {
+                "--command-file" => {
+                    if command_file.is_some() || i + 1 >= a.len() {
+                        return bad();
+                    }
+                    command_file = Some(a[i + 1].to_string());
+                    i += 2;
+                }
+                arg if id.is_none() && valid_id(arg) => {
+                    id = Some(arg.to_string());
+                    i += 1;
+                }
+                _ => return bad(),
             }
         }
+        return Some(Invocation::Attach { id, command_file });
+    }
+
+    match a.as_slice() {
         ["--attach-claim", id, pid] => match pid.parse::<u32>() {
             Ok(pid) if valid_id(id) && pid > 0 => Some(Invocation::AttachClaim {
                 id: id.to_string(),
                 pid,
+                edited: None,
+            }),
+            _ => bad(),
+        },
+        ["--attach-claim", id, pid, edited] => match pid.parse::<u32>() {
+            Ok(pid) if valid_id(id) && pid > 0 => Some(Invocation::AttachClaim {
+                id: id.to_string(),
+                pid,
+                edited: Some(edited.to_string()),
             }),
             _ => bad(),
         },
@@ -275,5 +314,89 @@ mod tests {
         assert!(matches!(parse(&a(&["--help"])), Invocation::Help));
         assert!(matches!(parse(&a(&["-h"])), Invocation::Help));
         assert!(matches!(parse(&a(&["--list"])), Invocation::List));
+    }
+
+    #[test]
+    fn attach_id_only() {
+        match parse(&a(&["--attach", "req1"])) {
+            Invocation::Attach { id, command_file } => {
+                assert_eq!(id, Some("req1".to_string()));
+                assert_eq!(command_file, None);
+            }
+            o => panic!("expected Attach, got {:?}", o),
+        }
+    }
+
+    #[test]
+    fn attach_id_and_command_file() {
+        match parse(&a(&["--attach", "req1", "--command-file", "/tmp/cmd"])) {
+            Invocation::Attach { id, command_file } => {
+                assert_eq!(id, Some("req1".to_string()));
+                assert_eq!(command_file, Some("/tmp/cmd".to_string()));
+            }
+            o => panic!("expected Attach, got {:?}", o),
+        }
+    }
+
+    #[test]
+    fn attach_command_file_without_id() {
+        match parse(&a(&["--attach", "--command-file", "-"])) {
+            Invocation::Attach { id, command_file } => {
+                assert_eq!(id, None);
+                assert_eq!(command_file, Some("-".to_string()));
+            }
+            o => panic!("expected Attach, got {:?}", o),
+        }
+    }
+
+    #[test]
+    fn attach_bare() {
+        match parse(&a(&["--attach"])) {
+            Invocation::Attach { id, command_file } => {
+                assert_eq!(id, None);
+                assert_eq!(command_file, None);
+            }
+            o => panic!("expected Attach, got {:?}", o),
+        }
+    }
+
+    #[test]
+    fn attach_command_file_missing_value_bad() {
+        assert!(matches!(
+            parse(&a(&["--attach", "req1", "--command-file"])),
+            Invocation::Bad(_)
+        ));
+    }
+
+    #[test]
+    fn attach_bad_id_bad() {
+        assert!(matches!(
+            parse(&a(&["--attach", "not a valid id"])),
+            Invocation::Bad(_)
+        ));
+    }
+
+    #[test]
+    fn attach_claim_with_edited_command() {
+        match parse(&a(&["--attach-claim", "req1", "42", "echo edited"])) {
+            Invocation::AttachClaim { id, pid, edited } => {
+                assert_eq!(id, "req1");
+                assert_eq!(pid, 42);
+                assert_eq!(edited, Some("echo edited".to_string()));
+            }
+            o => panic!("expected AttachClaim, got {:?}", o),
+        }
+    }
+
+    #[test]
+    fn attach_claim_without_edited_command() {
+        match parse(&a(&["--attach-claim", "req1", "42"])) {
+            Invocation::AttachClaim { id, pid, edited } => {
+                assert_eq!(id, "req1");
+                assert_eq!(pid, 42);
+                assert_eq!(edited, None);
+            }
+            o => panic!("expected AttachClaim, got {:?}", o),
+        }
     }
 }

@@ -209,6 +209,50 @@ runbox is an approval step. It is not a sandbox.
 - The GUI test needs `xvfb`, `xdotool`, `x11-utils`, `x11-apps`, `wmctrl`, `muffin`, `dbus`, `desktop-file-utils` and `libglib2.0-bin`. If one is missing it exits 77, which means skipped. A skip is not a pass.
 - CI runs formatting, clippy, the unit tests, a release build, the GUI test and the attach test on every pull request, inside a Debian 13 container.
 
+## macOS client
+
+`runbox-mac` (in `macos/`) is a second place to answer the workstation's
+runbox requests, for when you're on the Mac instead of at the desktop. The command still
+runs on the workstation — the Mac is only another place to approve it. The desktop window
+still opens for every request; whichever side answers first claims it, and the other
+window closes by itself.
+
+Install it **on the Mac** (it builds natively there):
+
+```bash
+cd macos && ./install-macos.sh
+```
+
+That builds `runbox-mac`, puts it in `~/.local/bin`, and loads a LaunchAgent so it starts
+at login and comes back after sleep. It writes a default config if you don't have one:
+
+```toml
+# ~/Library/Application Support/runbox/config.toml
+host = "devdesktop.tail472a26.ts.net"   # the workstation's Tailscale name or ssh alias
+user = "ajones"
+poll_secs = 2
+retry_secs = 10
+```
+
+It reaches the workstation over one reused ssh ControlMaster connection, key auth only
+(the key stays in `~/.ssh` or the keychain, never in the config). Remote Login must be on
+on the Mac's target, and the workstation must accept your key. While the link is down the
+menu bar shows **offline** and it retries quietly every `retry_secs`.
+
+Each waiting request opens a window: the id in red, the command in an editable box.
+**Enter** (or Run) runs it, **Shift+Enter** adds a newline, **Esc** declines (the caller
+gets 125). If you edit the command, the edit is uploaded to the workstation and run via
+`runbox --attach <id> --command-file`, and the result records the edited command exactly
+as an edited desktop run does. Running opens a real terminal in the window for the
+attach — sudo prompts and the confirm work there; **Ctrl+C** stops the command, and
+**Esc twice within 3 s** kills it and closes. The menu bar shows how many requests are
+waiting, online/offline, and Quit.
+
+The Linux side of the edit capability is `runbox --attach [ID] --command-file PATH`
+(`-` reads the edited command from stdin); see `tests/attach_e2e.py`. The macOS crate is
+pure-Rust egui, so CI cross-checks it for both `aarch64-apple-darwin` and
+`x86_64-apple-darwin` on the Linux runner; the real build and test happen on the Mac.
+
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

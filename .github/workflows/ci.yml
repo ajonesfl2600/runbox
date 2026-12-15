@@ -70,6 +70,14 @@ jobs:
       - name: Release build
         run: cargo build --release
 
+      # The macOS client is pure-Rust egui, so a Linux runner can
+      # cross-check both Mac targets and catch compile breaks without a Mac.
+      - name: macOS client cross-check
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo check -p runbox-mac --target aarch64-apple-darwin --all-targets
+          cargo check -p runbox-mac --target x86_64-apple-darwin --all-targets
+
       # Exit 77 (a tool is missing, so SKIPPED) is non-zero and fails this step.
       # Never add `|| true` or an exit-77 escape here.
       - name: GUI test (Xvfb + muffin + xdotool)

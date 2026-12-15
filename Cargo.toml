@@ -10,6 +10,12 @@ readme = "README.md"
 keywords = ["terminal", "popup", "gtk4", "vte", "approval"]
 categories = ["command-line-utilities", "gui"]
 
+[workspace]
+# The Linux popup is the default member; the macOS client (runbox#18) builds only
+# when asked for explicitly with a macOS target, so a Linux build never pulls egui.
+members = ["macos"]
+default-members = ["."]
+
 [dependencies]
 gdk4-x11 = { version = "0.11", features = ["xlib"] }
 gio = { version = "0.22", features = ["v2_80"] }

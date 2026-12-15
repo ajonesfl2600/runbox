@@ -48,22 +48,28 @@ impl RunResult {
     }
 
     pub fn write_output_file(&self, path: &str) -> Result<(), String> {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Created 0600 from the start: the output can hold secrets, so it is never
-        // world-readable, not even for the moment before a chmod.
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("{}: {}", path, e))?;
-        file.write_all(self.output.as_bytes())
-            .map_err(|e| format!("{}: {}", path, e))?;
-        // An existing file keeps its old mode on truncate, so set it explicitly too.
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms).map_err(|e| format!("{}: {}", path, e))
+        write_private_file(path, &self.output)
     }
+}
+
+/// Write `text` to `path`, mode 0600. Used for --output-file on both the session-bus
+/// path (the window process writes it) and the socket path (the caller writes it).
+pub fn write_private_file(path: &str, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Created 0600 from the start: the output can hold secrets, so it is never
+    // world-readable, not even for the moment before a chmod.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {}", path, e))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("{}: {}", path, e))?;
+    // An existing file keeps its old mode on truncate, so set it explicitly too.
+    let perms = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(path, perms).map_err(|e| format!("{}: {}", path, e))
 }
 
 fn escape(s: &str) -> String {

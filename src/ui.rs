@@ -100,7 +100,9 @@ struct State {
 
 /// A `runbox --request` caller waiting for the command it put in the box.
 pub struct Request {
-    caller: gio::ApplicationCommandLine,
+    caller: Option<gio::ApplicationCommandLine>,
+    /// H2: cross-user socket caller. The result is sent here instead of to a D-Bus caller.
+    socket_tx: Option<std::sync::mpsc::Sender<(i32, String, String)>>,
     id: String,
     /// What the caller asked for. The person can edit it before it runs.
     command: String,
@@ -130,7 +132,30 @@ impl Request {
         opened: u64,
     ) -> Self {
         Request {
-            caller,
+            caller: Some(caller),
+            socket_tx: None,
+            id,
+            command,
+            json,
+            output_file,
+            opened,
+            run: None,
+        }
+    }
+
+    /// A request arriving over the shared cross-user socket. The
+    /// result goes back through `socket_tx` when the run finishes.
+    pub fn new_socket(
+        id: String,
+        command: String,
+        json: bool,
+        output_file: Option<String>,
+        opened: u64,
+        socket_tx: std::sync::mpsc::Sender<(i32, String, String)>,
+    ) -> Self {
+        Request {
+            caller: None,
+            socket_tx: Some(socket_tx),
             id,
             command,
             json,
@@ -165,21 +190,38 @@ impl Request {
     /// Send the caller its result. Its `runbox --request` process exits with `code`.
     fn answer(self, output: &str, code: u8, note: &str, status: Status) {
         let result = self.result(output, code, status);
+        // H2: cross-user socket caller — send the result back over the channel.
+        if let Some(tx) = &self.socket_tx {
+            let out = if self.json {
+                format!("{}\n", result.to_json())
+            } else {
+                result.output.clone()
+            };
+            // --output-file over the socket: the caller writes the file itself, in its own
+            // folder and as its own user. The hub never writes a path a caller names, since
+            // it runs as the desktop user. The full output rides after a US in stderr.
+            let mut err = format!("runbox: {note}\n");
+            if self.output_file.is_some() {
+                err.push(crate::socket::US);
+                err.push_str(&result.output);
+            }
+            let _ = tx.send((i32::from(code), out, err));
+            return;
+        }
+        let Some(caller) = &self.caller else { return };
         if let Some(path) = &self.output_file
             && let Err(err) = result.write_output_file(path)
         {
-            self.caller
-                .printerr_literal(&format!("runbox: can't write --output-file: {err}\n"));
+            caller.printerr_literal(&format!("runbox: can't write --output-file: {err}\n"));
         }
         if self.json {
-            self.caller
-                .print_literal(&format!("{}\n", result.to_json()));
+            caller.print_literal(&format!("{}\n", result.to_json()));
         } else if !result.output.is_empty() {
-            self.caller.print_literal(&result.output);
+            caller.print_literal(&result.output);
         }
-        self.caller.printerr_literal(&format!("runbox: {note}\n"));
-        self.caller.set_exit_code(glib::ExitCode::from(code));
-        self.caller.done();
+        caller.printerr_literal(&format!("runbox: {note}\n"));
+        caller.set_exit_code(glib::ExitCode::from(code));
+        caller.done();
     }
 }
 
@@ -454,9 +496,17 @@ impl RunBox {
 
     /// `runbox --attach` takes this request. The window shows
     /// that it's being answered elsewhere and stops taking Enter. Returns the
-    /// command to run, or None when there's nothing waiting to take.
-    pub fn claim_remote(&self, pid: u32) -> Option<String> {
-        let command = self.waiting_command()?;
+    /// command to run, or None when there's nothing waiting to take. `edited`
+    /// (runbox#18) is a command edited on the attaching side: it overrides the one
+    /// as sent and is what the run records, exactly as an edited desktop run does.
+    pub fn claim_remote(&self, pid: u32, edited: Option<String>) -> Option<String> {
+        let command = match edited {
+            Some(c) => {
+                self.waiting_command()?;
+                c
+            }
+            None => self.waiting_command()?,
+        };
         {
             let mut state = self.state.borrow_mut();
             state.remote = Some(pid);

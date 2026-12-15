@@ -1,0 +1,23 @@
+[package]
+name = "runbox-mac"
+version = "0.1.0"
+edition = "2024"
+description = "macOS client for runbox: answer the workstation's runbox requests from the Mac"
+authors = ["Adam Jones"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ajonesfl2600/runbox"
+readme = "README.md"
+keywords = ["runbox", "macos", "approval", "terminal"]
+categories = ["command-line-utilities", "gui"]
+
+[[bin]]
+name = "runbox-mac"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+alacritty_terminal = "0.25"
+portable-pty = "0.8"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+dirs = "5"

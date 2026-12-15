@@ -125,6 +125,9 @@ def main():
         env = dict(
             os.environ, XDG_RUNTIME_DIR=run, DISPLAY=display, DBUS_SESSION_BUS_ADDRESS=bus,
             HOME=work, GTK_A11Y="none", GDK_BACKEND="x11", GTK_USE_PORTAL="0", SHELL="/bin/bash",
+            # Private shared socket too: without this, attach_call finds the REAL desktop
+            # runbox's /run/runbox/hub.sock and talks to it instead of this test's window.
+            RUNBOX_SOCKET=os.path.join(run, "hub.sock"),
         )
         env.pop("WAYLAND_DISPLAY", None)
         run_checks(binary, env)
@@ -296,6 +299,32 @@ def run_checks(binary, env):
         r4.kill()
         r4.communicate()
         check(name, False, "caller hung")
+
+    # 6. runbox#18: --command-file runs the EDITED command, and the result records it
+    #    exactly as an edited desktop run does.
+    fd_ed, edited_path = tempfile.mkstemp(prefix="runbox-edited.", dir=scratch_dir())
+    with os.fdopen(fd_ed, "w") as f:
+        f.write("echo edited-ran\n")
+    r6 = request("echo original-should-not-run", "edit-test")
+    wait_listed("edit-test")
+    seen, code = attach([("Enter runs it", "\n")],
+                        extra=("edit-test", "--command-file", edited_path))
+    out, err, res = result_of(r6)
+    check("--command-file: the confirm shows the edited command", "echo edited-ran" in seen,
+          seen[-160:])
+    check("--command-file: attach exits with the edited command's code (0)", code == 0,
+          f"code={code}")
+    check("--command-file: the edited command ran, not the original",
+          "edited-ran" in res.get("output", "")
+          and "original-should-not-run" not in res.get("output", ""), str(res)[:200])
+    check("--command-file: the result records the edited command",
+          res.get("command") == "echo edited-ran", str(res)[:200])
+    os.remove(edited_path)
+
+
+def scratch_dir():
+    d = os.environ.get("TMPDIR") or "/tmp"
+    return d if os.path.isdir(d) else "/tmp"
 
 
 if __name__ == "__main__":
